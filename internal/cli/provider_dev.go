@@ -626,7 +626,7 @@ func captureLocalReviewEvidence(ctx context.Context, directory string, sources [
 			allAvailable = false
 			continue
 		}
-		file, exists, err := readWorkspaceFile(ctx, root, source, false)
+		file, exists, err := readWorkspaceFile(ctx, root, source, false, true)
 		if err != nil {
 			return "", false, fmt.Errorf("read source %q: %w", source, err)
 		}

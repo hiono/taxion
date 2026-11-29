@@ -121,7 +121,7 @@ func snapshotWorkspace(ctx context.Context, directory string, paths map[string]b
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		f, exists, err := readWorkspaceFile(ctx, root, path, submodule)
+		f, exists, err := readWorkspaceFile(ctx, root, path, submodule, false)
 		if err != nil {
 			return nil, fmt.Errorf("snapshot %q: %w", path, err)
 		}
@@ -461,4 +461,8 @@ func snapshotData(r io.Reader, mode string) (workspaceFile, error) {
 	var sum [32]byte
 	copy(sum[:], h.Sum(nil))
 	return workspaceFile{mode: mode, hash: sum, data: content, large: large}, nil
+}
+
+func snapshotReviewData(r io.Reader, mode string) (workspaceFile, error) {
+	return snapshotData(io.LimitReader(r, maxLocalReviewEvidenceBytes+1), mode)
 }

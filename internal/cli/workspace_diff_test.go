@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"os/exec"
@@ -43,6 +44,29 @@ func testCaptureWorkspaceBaseline(t *testing.T, dir string) (*workspaceBaseline,
 		t.Cleanup(func() { _ = baseline.close() })
 	}
 	return baseline, err
+}
+
+func TestReviewSourceReadIsBounded(t *testing.T) {
+	input := strings.Repeat("x", maxWorkspaceDiffBytes+1024)
+	reader := strings.NewReader(input)
+	file, err := snapshotReviewData(reader, "100644")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read := len(input) - reader.Len(); read != maxLocalReviewEvidenceBytes+1 || len(file.data) != read {
+		t.Fatalf("read %d bytes and retained %d; want %d", read, len(file.data), maxLocalReviewEvidenceBytes+1)
+	}
+}
+
+func TestWorkspaceSnapshotStillHashesWholeLargeFile(t *testing.T) {
+	input := bytes.Repeat([]byte("x"), maxWorkspaceDiffBytes+1024)
+	file, err := snapshotData(bytes.NewReader(input), "100644")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !file.large || file.hash != sha256.Sum256(input) {
+		t.Fatal("large workspace file was not fully hashed")
+	}
 }
 
 func TestWorkspaceDiffExcludesPreexistingUntrackedFiles(t *testing.T) {

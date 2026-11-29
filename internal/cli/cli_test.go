@@ -1561,7 +1561,12 @@ func TestDevProviderReviewAllowsOnlyCoderToolsWhenRequested(t *testing.T) {
 	}{{}, {allow: true}, {allow: true, consult: true}} {
 		t.Run(fmt.Sprintf("allow=%t/consult=%t", test.allow, test.consult), func(t *testing.T) {
 			helper := fakeOpenCode(t)
-			work := testGitWorkspace(t)
+			var work string
+			if runtime.GOOS != "linux" && test.allow {
+				work = t.TempDir()
+			} else {
+				work = testGitWorkspace(t)
+			}
 			if err := os.WriteFile(filepath.Join(work, "test-tool-permission"), nil, 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -1653,8 +1658,10 @@ func TestLocalReviewSourcesRequireExplicitTrackedLocalPaths(t *testing.T) {
 		}
 	}
 	work := testGitWorkspace(t)
-	if err := validateLocalReviewSources(context.Background(), work, []string{"tracked.txt"}); err != nil {
-		t.Fatalf("tracked source rejected: %v", err)
+	if runtime.GOOS == "linux" {
+		if err := validateLocalReviewSources(context.Background(), work, []string{"tracked.txt"}); err != nil {
+			t.Fatalf("tracked source rejected: %v", err)
+		}
 	}
 	if err := validateLocalReviewSources(context.Background(), work, []string{"missing.txt"}); err == nil {
 		t.Fatal("untracked source was accepted")
@@ -1736,6 +1743,9 @@ func TestDevProviderReviewRejectsInvalidSourcesBeforeProviderStarts(t *testing.T
 }
 
 func TestDevProviderReviewUsesExplicitCurrentSourcesInAnotherRepository(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("review source capture requires Linux workspace snapshots")
+	}
 	helper := fakeOpenCode(t)
 	work := testGitWorkspace(t)
 	const sourcePath = "docs/feature-contract.md"

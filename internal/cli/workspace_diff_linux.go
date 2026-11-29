@@ -21,7 +21,7 @@ func openWorkspaceRoot(directory string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), directory), nil
 }
 
-func readWorkspaceFile(ctx context.Context, root *os.File, path string, submodule bool) (workspaceFile, bool, error) {
+func readWorkspaceFile(ctx context.Context, root *os.File, path string, submodule, reviewSource bool) (workspaceFile, bool, error) {
 	parts := strings.Split(path, "/")
 	parent := int(root.Fd())
 	var opened []int
@@ -96,6 +96,10 @@ func readWorkspaceFile(ctx context.Context, root *os.File, path string, submodul
 	mode := "100644"
 	if info.Mode()&0111 != 0 {
 		mode = "100755"
+	}
+	if reviewSource {
+		f, err := snapshotReviewData(file, mode)
+		return f, true, err
 	}
 	f, err := snapshotData(file, mode)
 	return f, true, err
