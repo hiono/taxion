@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -33,6 +34,16 @@ func TestACPHelperProcess(t *testing.T) {
 	if os.Getenv("TAXION_ACP_HOLD_STDOUT") == "1" {
 		time.Sleep(2 * time.Second)
 		os.Exit(0)
+	}
+	if acpHelperSetting("windows-home") == "1" {
+		home := os.Getenv("HOME")
+		if home == "" || os.Getenv("USERPROFILE") != home ||
+			os.Getenv("APPDATA") != filepath.Join(home, ".config") ||
+			os.Getenv("LOCALAPPDATA") != filepath.Join(home, ".local", "share") ||
+			os.Getenv("TEMP") != filepath.Join(home, ".tmp") ||
+			os.Getenv("TMP") != filepath.Join(home, ".tmp") {
+			os.Exit(21)
+		}
 	}
 	if os.Getenv("COPILOT_GITHUB_TOKEN") != "" || os.Getenv("GH_TOKEN") != "" || os.Getenv("GITHUB_TOKEN") != "" {
 		os.Exit(17)
@@ -288,6 +299,8 @@ func TestACPHelperProcess(t *testing.T) {
 					os.Exit(1)
 				}
 				child := exec.Command(os.Args[0], "-test.run=TestACPHelperProcess")
+				// This deliberately surviving child must not lock the test workspace.
+				child.Dir = acpHelperSetting("hold-cwd")
 				child.Env = append(os.Environ(), "TAXION_ACP_HOLD_STDOUT=1")
 				child.Stdout = os.Stdout
 				if err := child.Start(); err != nil {
@@ -635,7 +648,7 @@ func TestACPAdapterCloseRetainsReaderFailureAfterCleanExit(t *testing.T) {
 	if err := adapter.trackProcess(process); err != nil {
 		t.Fatal(err)
 	}
-	process.wait(io.NopCloser(strings.NewReader("")), func() {})
+	process.wait(io.NopCloser(strings.NewReader("")), func() error { return nil })
 	deadline := time.Now().Add(time.Second)
 	for {
 		adapter.mu.Lock()
@@ -670,7 +683,7 @@ func TestACPWaitWithoutProcessStateIsUnconfirmed(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleaned := false
-	process.wait(io.NopCloser(strings.NewReader("")), func() { cleaned = true })
+	process.wait(io.NopCloser(strings.NewReader("")), func() error { cleaned = true; return nil })
 	if command.ProcessState != nil || cleaned {
 		t.Fatalf("unconfirmed process state=%v cleaned=%t", command.ProcessState, cleaned)
 	}
@@ -1220,8 +1233,42 @@ func newACPTestStartRequest(prompt, roleExecutionID string) StartRequest {
 	}
 }
 
+func TestACPWaitReportsHomeCleanupFailure(t *testing.T) {
+	command := exec.Command(os.Args[0], "-test.run=^TestACPHelperProcess$")
+	command.Env = []string{"TAXION_ACP_HELPER=1"}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	process := newACPProcess(command, nil)
+	adapter := &ACPAdapter{}
+	if err := adapter.trackProcess(process); err != nil {
+		t.Fatal(err)
+	}
+	close(process.readerDone)
+	process.wait(io.NopCloser(strings.NewReader("")), func() error { return errors.New("synthetic cleanup failure") })
+	deadline := time.Now().Add(time.Second)
+	for {
+		adapter.mu.Lock()
+		tracked := len(adapter.processes)
+		adapter.mu.Unlock()
+		if tracked == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("process tracker did not drain")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := adapter.Close(); !errors.Is(err, errACPHomeCleanup) {
+		t.Fatalf("retained cleanup failure was accepted: %v", err)
+	}
+}
+
 func newACPTestAdapter(t *testing.T) *ACPAdapter {
 	t.Helper()
+	if settings := os.Getenv("TAXION_ACP_HELPER"); settings != "" {
+		t.Setenv("TAXION_ACP_HELPER", settings+";hold-cwd="+os.TempDir())
+	}
 	adapter, err := NewACPAdapter(ACPConfig{
 		Command: os.Args[0], Args: []string{"-test.run=TestACPHelperProcess"},
 		WorkingDirectory: t.TempDir(), Identity: testIdentity(),
@@ -2297,11 +2344,12 @@ func TestACPAdapterPreservesPrivateConfiguredHomeDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewACPAdapter: %v", err)
 	}
+
 	info, err := os.Stat(profile)
 	if err != nil {
 		t.Fatalf("stat profile: %v", err)
 	}
-	if info.Mode().Perm() != 0700 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0700 {
 		t.Fatalf("profile permissions = %o, want 700", info.Mode().Perm())
 	}
 	if err := os.MkdirAll(filepath.Join(profile, ".copilot"), 0700); err != nil {
@@ -2316,6 +2364,20 @@ func TestACPAdapterPreservesPrivateConfiguredHomeDirectory(t *testing.T) {
 	}
 	if _, err := os.Stat(credentialFile); err != nil {
 		t.Fatalf("persistent profile data was removed: %v", err)
+	}
+}
+
+func TestACPAdapterSetsWindowsHomeVariables(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows profile environment")
+	}
+	t.Setenv("TAXION_ACP_HELPER", "1;windows-home=1")
+	adapter := newACPTestAdapter(t)
+	if _, err := adapter.Start(context.Background(), newACPTestStartRequest("home", "role_execution_home"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 

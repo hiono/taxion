@@ -11,11 +11,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/hiono/taxion/internal/fileutil"
 )
 
 const (
@@ -28,6 +31,7 @@ const (
 var errACPWriteNotDispatched = errors.New("ACP request was cancelled before dispatch")
 
 var errACPProcessFailed = errors.New("ACP process exited unsuccessfully")
+var errACPHomeCleanup = errors.New("ACP temporary home cleanup failed")
 var errACPProcessTerminated = errors.New("ACP process was interrupted; operation outcome may be unknown")
 var errACPOutputUnconfirmed = errors.New("ACP stdout did not finish draining after process exit")
 var errACPStdoutClosed = errors.New("ACP stdout closed")
@@ -136,6 +140,8 @@ type acpProcess struct {
 	failErr           error
 	failOnce          sync.Once
 	stopOnce          sync.Once
+	killMu            sync.Mutex
+	killed            bool
 	closing           atomic.Bool
 	readerStarted     atomic.Bool
 	updateMu          sync.Mutex
@@ -204,7 +210,7 @@ func NewACPAdapter(config ACPConfig) (*ACPAdapter, error) {
 		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return nil, errors.New("ACP home directory must be a real directory")
 		}
-		if err := os.Chmod(home, 0700); err != nil {
+		if err := fileutil.RestrictDirectory(home); err != nil {
 			return nil, errors.New("ACP home directory permissions could not be restricted")
 		}
 		config.HomeDirectory = home
@@ -1103,7 +1109,7 @@ func (a *ACPAdapter) Close() error {
 }
 
 func joinACPProcessErrors(current, incoming error) error {
-	for _, kind := range [...]error{errACPProcessFailed, errACPProcessTerminated, errACPOutputUnconfirmed, errACPTransportFailed} {
+	for _, kind := range [...]error{errACPProcessFailed, errACPProcessTerminated, errACPOutputUnconfirmed, errACPTransportFailed, errACPHomeCleanup} {
 		if errors.Is(incoming, kind) && !errors.Is(current, kind) {
 			return errors.Join(current, incoming)
 		}
@@ -1113,30 +1119,34 @@ func joinACPProcessErrors(current, incoming error) error {
 
 func (a *ACPAdapter) startProcess(formHandler func(context.Context, FormRequest) (FormResponse, error)) (*acpProcess, error) {
 	homeDir := a.config.HomeDirectory
-	cleanupHome := func() {}
+	cleanupHome := func() error { return nil }
 	if homeDir == "" {
 		var err error
 		homeDir, err = os.MkdirTemp("", "taxion-acp-home-")
 		if err != nil {
 			return nil, errors.New("prepare isolated ACP home failed")
 		}
-		cleanupHome = func() { _ = os.RemoveAll(homeDir) }
+		cleanupHome = func() error { return os.RemoveAll(homeDir) }
 	} else if err := os.MkdirAll(homeDir, 0700); err != nil {
 		return nil, errors.New("prepare persistent ACP home failed")
 	}
-	for _, directory := range []string{".config", ".cache", ".local/share"} {
+	info, err := os.Lstat(homeDir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		cleanupHome()
+		return nil, errors.New("ACP home must be a real directory")
+	}
+	if err := fileutil.RestrictDirectory(homeDir); err != nil {
+		cleanupHome()
+		return nil, errors.New("restrict ACP home permissions failed")
+	}
+	directories := []string{".config", ".cache", ".local/share"}
+	if runtime.GOOS == "windows" {
+		directories = append(directories, ".tmp")
+	}
+	for _, directory := range directories {
 		if err := os.MkdirAll(filepath.Join(homeDir, directory), 0700); err != nil {
 			cleanupHome()
 			return nil, errors.New("prepare ACP home failed")
-		}
-	}
-	if a.config.HomeDirectory != "" {
-		if err := os.Chmod(homeDir, 0700); err != nil {
-			return nil, errors.New("restrict persistent ACP home permissions failed")
-		}
-		info, err := os.Lstat(homeDir)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return nil, errors.New("persistent ACP home must be a real directory")
 		}
 	}
 	command := exec.Command(a.config.Command, a.config.Args...)
@@ -1161,6 +1171,15 @@ func (a *ACPAdapter) startProcess(formHandler func(context.Context, FormRequest)
 		"XDG_CONFIG_HOME=" + filepath.Join(homeDir, ".config"),
 		"XDG_CACHE_HOME=" + filepath.Join(homeDir, ".cache"),
 		"XDG_DATA_HOME=" + filepath.Join(homeDir, ".local", "share"),
+	}
+	if runtime.GOOS == "windows" {
+		env = append(env,
+			"USERPROFILE="+homeDir,
+			"APPDATA="+filepath.Join(homeDir, ".config"),
+			"LOCALAPPDATA="+filepath.Join(homeDir, ".local", "share"),
+			"TEMP="+filepath.Join(homeDir, ".tmp"),
+			"TMP="+filepath.Join(homeDir, ".tmp"),
+		)
 	}
 	for _, name := range a.config.Environment {
 		if value, ok := os.LookupEnv(name); ok {
@@ -1196,7 +1215,7 @@ func (a *ACPAdapter) startProcess(formHandler func(context.Context, FormRequest)
 	return process, nil
 }
 
-func (p *acpProcess) wait(stdoutRead io.ReadCloser, cleanupHome func()) {
+func (p *acpProcess) wait(stdoutRead io.ReadCloser, cleanupHome func() error) {
 	if p.cancelForms != nil {
 		defer p.cancelForms()
 	}
@@ -1208,7 +1227,10 @@ func (p *acpProcess) wait(stdoutRead io.ReadCloser, cleanupHome func()) {
 			return
 		}
 		p.exitErr = errACPProcessFailed
-		if p.cmd.ProcessState.ExitCode() == -1 {
+		p.killMu.Lock()
+		killed := p.killed
+		p.killMu.Unlock()
+		if p.cmd.ProcessState.ExitCode() == -1 || runtime.GOOS == "windows" && killed {
 			p.exitErr = errACPProcessTerminated
 		}
 	}
@@ -1233,7 +1255,9 @@ func (p *acpProcess) wait(stdoutRead io.ReadCloser, cleanupHome func()) {
 	if err := p.failure(); err != nil && !errors.Is(err, errACPStdoutClosed) {
 		p.exitErr = errors.Join(p.exitErr, fmt.Errorf("%w: %v", errACPTransportFailed, err))
 	}
-	cleanupHome()
+	if err := cleanupHome(); err != nil {
+		p.exitErr = errors.Join(p.exitErr, errACPHomeCleanup)
+	}
 	close(p.done)
 }
 
@@ -1461,7 +1485,9 @@ func (p *acpProcess) terminate() {
 			_ = p.stdin.Close()
 		}
 		if p.cmd != nil && p.cmd.Process != nil {
-			_ = p.cmd.Process.Kill()
+			p.killMu.Lock()
+			p.killed = p.cmd.Process.Kill() == nil
+			p.killMu.Unlock()
 		}
 	})
 }

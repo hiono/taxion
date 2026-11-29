@@ -3069,6 +3069,19 @@ func TestCopilotProfileEnvironmentUsesAllowlist(t *testing.T) {
 		}
 		got[name] = value
 	}
+	if runtime.GOOS == "windows" {
+		for name, want := range map[string]string{
+			"USERPROFILE":  profile,
+			"APPDATA":      filepath.Join(profile, ".config"),
+			"LOCALAPPDATA": filepath.Join(profile, ".local", "share"),
+			"TEMP":         filepath.Join(profile, ".tmp"),
+			"TMP":          filepath.Join(profile, ".tmp"),
+		} {
+			if got[name] != want {
+				t.Errorf("%s is not isolated to the profile", name)
+			}
+		}
+	}
 
 	for name, want := range map[string]string{
 		"PATH":            "/trusted/bin",

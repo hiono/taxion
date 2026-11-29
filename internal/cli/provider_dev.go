@@ -19,6 +19,7 @@ import (
 
 	"github.com/hiono/taxion/internal/controller"
 	"github.com/hiono/taxion/internal/domain"
+	"github.com/hiono/taxion/internal/fileutil"
 	"github.com/hiono/taxion/internal/provider"
 	"github.com/hiono/taxion/internal/store"
 )
@@ -989,8 +990,13 @@ func copilotProfileDirectory() (string, error) {
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return "", errors.New("Copilot CLI profile must be a real directory")
 	}
-	if err := os.Chmod(profile, 0700); err != nil {
+	if err := fileutil.RestrictDirectory(profile); err != nil {
 		return "", errors.New("restrict Copilot CLI profile permissions failed")
+	}
+	if runtime.GOOS == "windows" {
+		if err := os.MkdirAll(filepath.Join(profile, ".tmp"), 0700); err != nil {
+			return "", errors.New("prepare private Copilot CLI temporary directory failed")
+		}
 	}
 	return profile, nil
 }
@@ -1017,6 +1023,15 @@ func copilotProfileEnvironment(profile string) []string {
 		"XDG_CACHE_HOME="+filepath.Join(profile, ".cache"),
 		"XDG_DATA_HOME="+filepath.Join(profile, ".local", "share"),
 	)
+	if runtime.GOOS == "windows" {
+		environment = append(environment,
+			"USERPROFILE="+profile,
+			"APPDATA="+filepath.Join(profile, ".config"),
+			"LOCALAPPDATA="+filepath.Join(profile, ".local", "share"),
+			"TEMP="+filepath.Join(profile, ".tmp"),
+			"TMP="+filepath.Join(profile, ".tmp"),
+		)
+	}
 	return environment
 }
 
