@@ -11,6 +11,8 @@ taxion run --request "依頼内容" --working-directory /path/to/work --allow-co
 
 Plannerの計画、Coderの作業、Reviewerの指摘、Coderの修正、再レビューを順に実行し、会話をローカルJobに保存します。表示されたJob IDは `taxion job show <job-id>` で参照できます。`--store` で保存先、`--timeout` で実行期限を変更できます。
 
+各工程は情報不足時に前の工程へ質問し、回答後に同じsessionで作業を続けます。Plannerから利用者への質問は表示され、標準入力から1行で回答します。入力待ちは `--timeout` では中断されません。回答を受け取れなければ処理を停止し、保存済みの会話と変更を残します。Agentが応答先頭に `QUESTION:` を付けた場合だけ質問として扱うため、Providerが指示に従わない場合は自動転送されません。質問・回答はOrchestratorの記録として保存されます。Coderには質問への回答中もツール許可が残り、ファイルを変更しないよう求める指示は強制されません。Reviewerがレビュー中に質問した場合、その回答後に取得可能な作業領域の差分がレビュー用差分と異なれば停止します。この確認では、差分に含まれない変更や、確認後の変更は検知できません。
+
 Job IDの出力に失敗した場合、Providerは起動せず、作成済みJobは残ります。同じ `--store` を指定した `taxion job list` で確認してください。パイプの読み手が終了した場合などは、SIGPIPEにより案内を表示せず終了することがあります。
 
 `--consult` を指定すると、Coderに作業前の質問を一つ求め、同じPlanner sessionの回答をCoderへ返します。質問・回答は両方のReviewerにも送ります。

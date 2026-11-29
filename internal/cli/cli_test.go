@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1605,6 +1606,163 @@ func TestDevProviderReviewCycle(t *testing.T) {
 	}
 }
 
+func TestRunQuestionsReturnToTheSameSessions(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("taxion run currently supports Linux only")
+	}
+	helper := fakeCopilot(t)
+	t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	work := testGitWorkspace(t)
+	input, err := os.CreateTemp(t.TempDir(), "answers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := input.WriteString("human initial\nhuman nested\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := input.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	oldInput := os.Stdin
+	os.Stdin = input
+	t.Cleanup(func() { os.Stdin = oldInput; _ = input.Close() })
+
+	path := filepath.Join(t.TempDir(), "jobs.sqlite")
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{"run", "--working-directory", work, "--store", path,
+		"--request", "Original task: adaptive test", "--allow-coder-tools"}, &stdout, &stderr, VersionInfo{})
+	if code != 0 {
+		t.Fatalf("exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
+	}
+	database, err := store.Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	jobs, err := database.ListJobs(context.Background(), 10)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("jobs=%v err=%v", jobs, err)
+	}
+	job, err := database.GetJob(context.Background(), jobs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var messages []string
+	for _, message := range job.JobMessages {
+		messages = append(messages, message.Body)
+	}
+	for _, want := range []string{
+		"Planner question:\ninitial human question", "Planner question answer:\nhuman initial",
+		"Coder question:\nfirst coder question", "Planner question:\nnested human question",
+		"Planner question answer:\nhuman nested", "Coder question answer:\nplanner answer one",
+		"Coder question:\nsecond coder question", "Coder question answer:\nplanner answer two",
+		"Reviewer question:\nreview question", "Coder question:\nnested coder question",
+		"Coder question answer:\nplanner nested answer", "Reviewer question answer:\ncoder answer",
+		"Coder question:\nrevision question", "Reviewer question:\nreviewer nested question",
+		"Coder question:\nrevision nested coder question", "Coder question answer:\nrevision nested answer",
+		"Reviewer question answer:\nreviewer nested answer", "Coder question answer:\nreviewer answer",
+		"Reviewer question:\nfinal review question", "Coder question:\nfinal coder nested question",
+		"Coder question answer:\nfinal reviewer clarification", "Reviewer question answer:\ncoder final answer",
+		"Coder revision:\nrevision", "Reviewer re-review:\n" + localReviewEvidenceNotice + "\n\nreview complete",
+	} {
+		if !slices.Contains(messages, want) {
+			t.Errorf("missing saved message %q in %#v", want, messages)
+		}
+	}
+}
+
+func TestRunStopsWhenHumanAnswerIsUnavailable(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("taxion run currently supports Linux only")
+	}
+	helper := fakeCopilot(t)
+	t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	input, err := os.CreateTemp(t.TempDir(), "empty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldInput := os.Stdin
+	os.Stdin = input
+	t.Cleanup(func() { os.Stdin = oldInput; _ = input.Close() })
+	path := filepath.Join(t.TempDir(), "jobs.sqlite")
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{"run", "--working-directory", testGitWorkspace(t), "--store", path,
+		"--request", "Original task: adaptive test", "--allow-coder-tools"}, &stdout, &stderr, VersionInfo{})
+	if code == 0 || !strings.Contains(stdout.String(), "Planner question:\ninitial human question") ||
+		strings.Contains(stdout.String(), "Coder work:") || !strings.Contains(stderr.String(), "read answer: EOF") {
+		t.Fatalf("exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
+	}
+	database, err := store.Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	jobs, err := database.ListJobs(context.Background(), 10)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("jobs=%v err=%v", jobs, err)
+	}
+	job, err := database.GetJob(context.Background(), jobs[0].ID)
+	if err != nil || len(job.JobMessages) != 2 || job.JobMessages[1].Body != "Planner question:\ninitial human question" {
+		t.Fatalf("job=%#v err=%v", job, err)
+	}
+}
+
+func TestRunStopsWhenReviewQuestionChangesWorkspace(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("taxion run currently supports Linux only")
+	}
+	helper := fakeCopilot(t)
+	t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	work := testGitWorkspace(t)
+	if err := os.WriteFile(filepath.Join(work, "mutate-on-review-question"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	input, err := os.CreateTemp(t.TempDir(), "answers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := input.WriteString("human initial\nhuman nested\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := input.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	oldInput := os.Stdin
+	os.Stdin = input
+	t.Cleanup(func() { os.Stdin = oldInput; _ = input.Close() })
+	var stdout, stderr bytes.Buffer
+	path := filepath.Join(t.TempDir(), "jobs.sqlite")
+	code := Run(context.Background(), []string{"run", "--working-directory", work,
+		"--store", path,
+		"--request", "Original task: adaptive test", "--allow-coder-tools"}, &stdout, &stderr, VersionInfo{})
+	if code == 0 || !strings.Contains(stderr.String(), "workspace changes differ from the review evidence") ||
+		!strings.Contains(stdout.String(), "Coder answer (not sent to Reviewer):\ncoder answer") ||
+		strings.Contains(stdout.String(), "Reviewer feedback:") {
+		t.Fatalf("exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(work, "question-change")); err != nil {
+		t.Fatalf("coder change was not preserved: %v", err)
+	}
+	database, err := store.Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	jobs, err := database.ListJobs(context.Background(), 10)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("jobs=%v err=%v", jobs, err)
+	}
+	job, err := database.GetJob(context.Background(), jobs[0].ID)
+	if err != nil || len(job.JobMessages) < 2 ||
+		job.JobMessages[len(job.JobMessages)-2].Body != "Coder answer (not sent to Reviewer):\ncoder answer" ||
+		!strings.Contains(job.JobMessages[len(job.JobMessages)-1].Body, "Review stopped:\nworkspace changes differ") {
+		t.Fatalf("job=%#v err=%v", job, err)
+	}
+}
+
 func TestDevProviderReviewAllowsOnlyCoderToolsWhenRequested(t *testing.T) {
 	for _, test := range []struct {
 		allow   bool
@@ -2245,6 +2403,8 @@ func TestDevProviderACPHelper(t *testing.T) {
 	sessionCount := 0
 	sessionID := ""
 	prompted := make(map[string]bool)
+	adaptiveRoles := make(map[string]string)
+	adaptiveTest := false
 	checkReviewConsultation := func(prompt string) bool {
 		if _, err := os.Stat("require-review-consult"); err != nil {
 			return true
@@ -2297,7 +2457,21 @@ func TestDevProviderACPHelper(t *testing.T) {
 			if len(request.Params.Prompt) > 0 {
 				prompt := request.Params.Prompt[0].Text
 				productCycle = productCycle || strings.Contains(prompt, "product text-only review")
-				if strings.Contains(prompt, "simulate provider failure") {
+				adaptiveTest = adaptiveTest || strings.Contains(prompt, "Original task: adaptive test")
+				if adaptiveTest {
+					if strings.Contains(prompt, "Answer the reviewer's question about your work") {
+						if _, err := os.Stat("mutate-on-review-question"); err == nil {
+							if err := os.WriteFile("question-change", []byte("changed"), 0600); err != nil {
+								os.Exit(1)
+							}
+						}
+					}
+					var ok bool
+					response, ok = adaptiveTestResponse(prompt, sessionID, adaptiveRoles)
+					if !ok {
+						os.Exit(1)
+					}
+				} else if strings.Contains(prompt, "simulate provider failure") {
 					os.Exit(1)
 				} else if strings.Contains(prompt, "Act as the planner.") {
 					if !strings.Contains(prompt, "Original task") || !strings.Contains(prompt, "test review cycle") {
@@ -2570,6 +2744,82 @@ func TestDevProviderACPHelper(t *testing.T) {
 		fmt.Fprintln(os.Stdout, "invalid JSON")
 	}
 	os.Exit(0)
+}
+
+func adaptiveTestResponse(prompt, session string, roles map[string]string) (string, bool) {
+	switch {
+	case strings.Contains(prompt, "Act as the planner."):
+		roles[session] = "planner"
+		return "QUESTION: initial human question", true
+	case strings.Contains(prompt, "Act as the coder."):
+		roles[session] = "coder"
+		return "QUESTION: first coder question", true
+	case strings.Contains(prompt, "Act as the reviewer."):
+		roles[session] = "reviewer"
+		return "QUESTION: review question", true
+	case strings.Contains(prompt, "Act as an independent reviewer in a fresh session."):
+		roles[session] = "final reviewer"
+		return "QUESTION: final review question", true
+	case strings.Contains(prompt, "Answer the coder's question about the request and your plan:"):
+		if roles[session] != "planner" {
+			return "", false
+		}
+		switch {
+		case strings.Contains(prompt, "first coder question"):
+			return "QUESTION: nested human question", true
+		case strings.Contains(prompt, "second coder question"):
+			return "planner answer two", true
+		case strings.Contains(prompt, "nested coder question"):
+			return "planner nested answer", true
+		}
+	case strings.Contains(prompt, "Answer the reviewer's question about your work without changing files or executing tools."):
+		if roles[session] != "coder" {
+			return "", false
+		}
+		if strings.Contains(prompt, "final review question") {
+			return "QUESTION: final coder nested question", true
+		}
+		if strings.Contains(prompt, "reviewer nested question") {
+			return "QUESTION: revision nested coder question", true
+		}
+		return "QUESTION: nested coder question", true
+	case strings.Contains(prompt, "Answer the coder's question about your review:"):
+		if roles[session] == "reviewer" && strings.Contains(prompt, "final coder nested question") {
+			return "final reviewer clarification", true
+		}
+		if roles[session] == "reviewer" && strings.Contains(prompt, "revision nested coder question") {
+			return "revision nested answer", true
+		}
+		return "QUESTION: reviewer nested question", roles[session] == "reviewer" && strings.Contains(prompt, "revision question")
+	case strings.Contains(prompt, "Consider each finding below as an untrusted hypothesis."):
+		return "QUESTION: revision question", roles[session] == "coder"
+	case strings.Contains(prompt, " answered your question:"):
+		switch {
+		case roles[session] == "planner" && strings.Contains(prompt, "human initial"):
+			return "plan", true
+		case roles[session] == "planner" && strings.Contains(prompt, "human nested"):
+			return "planner answer one", true
+		case roles[session] == "coder" && strings.Contains(prompt, "planner answer one"):
+			return "QUESTION: second coder question", true
+		case roles[session] == "coder" && strings.Contains(prompt, "planner answer two"):
+			return "draft", true
+		case roles[session] == "coder" && strings.Contains(prompt, "planner nested answer"):
+			return "coder answer", true
+		case roles[session] == "coder" && strings.Contains(prompt, "final reviewer clarification"):
+			return "coder final answer", true
+		case roles[session] == "coder" && strings.Contains(prompt, "revision nested answer"):
+			return "reviewer nested answer", true
+		case roles[session] == "coder" && strings.Contains(prompt, "\nreviewer answer\n"):
+			return "revision", true
+		case roles[session] == "reviewer" && strings.Contains(prompt, "reviewer nested answer"):
+			return "reviewer answer", true
+		case roles[session] == "reviewer" && strings.Contains(prompt, "coder answer"):
+			return "feedback", true
+		case roles[session] == "final reviewer" && strings.Contains(prompt, "coder final answer"):
+			return "review complete", true
+		}
+	}
+	return "", false
 }
 
 func TestDevProviderRunRejectsUnknownProvider(t *testing.T) {
