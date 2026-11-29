@@ -732,7 +732,7 @@ Usage:
   taxion init [--dir <project-directory>]
   taxion ready
   taxion doctor
-  taxion run --request "..." --allow-coder-tools [--consult] [--review-source <tracked-path> ...] [--working-directory .]
+  taxion run --request "..." --allow-coder-tools [--job <local-job-id>] [--pause-after-coder] [--consult] [--review-source <tracked-path> ...] [--working-directory .]
   taxion provider login
   taxion auth login
   taxion job create --request "Trusted OIDC-authenticated DRAFT"

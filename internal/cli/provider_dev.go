@@ -64,7 +64,7 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	prompt := flags.String("prompt", "", "Natural-language prompt (defaults to the local Job request)")
-	requestText := flags.String("request", "", "Natural-language request for a new local Job")
+	requestText := flags.String("request", "", "Natural-language request or continuation")
 	backend := flags.String("provider", "copilot", "Provider: copilot or opencode")
 	command := flags.String("command", "", "Provider CLI executable")
 	workingDirectory := flags.String("working-directory", ".", "Provider working directory")
@@ -79,14 +79,16 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 		return nil
 	})
 	allowTools := flags.Bool("allow-coder-tools", false, "Allow the local coder's tool requests on the host without OS isolation")
+	pauseAfterCoder := flags.Bool("pause-after-coder", false, "Pause after saving the Coder's work")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
+	resuming := product && *localJobID != ""
 	if product {
-		if flags.NArg() != 0 || strings.TrimSpace(*requestText) == "" || *localJobID != "" ||
+		if flags.NArg() != 0 || strings.TrimSpace(*requestText) == "" ||
 			*prompt != "" || *command != "" || *review || !*allowTools || *timeout <= 0 ||
 			*backend != "copilot" {
-			fmt.Fprintln(stderr, "usage: taxion run --request \"...\" --allow-coder-tools [--consult] [--review-source <tracked-path> ...] [--provider copilot] [--working-directory .]")
+			fmt.Fprintln(stderr, "usage: taxion run --request \"...\" --allow-coder-tools [--job <local-job-id>] [--pause-after-coder] [--consult] [--review-source <tracked-path> ...] [--provider copilot] [--working-directory .]")
 			return 2
 		}
 		*prompt = *requestText
@@ -95,8 +97,8 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 			fmt.Fprintln(stderr, "taxion run currently supports Linux only")
 			return 1
 		}
-	} else if *requestText != "" {
-		fmt.Fprintln(stderr, "--request is only supported by taxion run")
+	} else if *requestText != "" || *pauseAfterCoder {
+		fmt.Fprintln(stderr, "--request and --pause-after-coder are only supported by taxion run")
 		return 2
 	}
 	if flags.NArg() != 0 || (strings.TrimSpace(*prompt) == "" && *localJobID == "") || *timeout <= 0 ||
@@ -196,7 +198,7 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 			return report(stderr, err)
 		}
 		defer database.Close()
-		if product {
+		if product && *localJobID == "" {
 			id, idErr := domain.NewID("job")
 			if idErr != nil {
 				return report(stderr, idErr)
@@ -270,6 +272,10 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 
 	conversationContext := promptText
+	if resuming {
+		conversationContext += "\n\nContinue from the saved conversation and current working directory. Past workspace diffs are historical evidence, not proof of the current state. The workspace diff for this run covers only changes made during this run; inspect current files when needed. Do not automatically repeat completed operations or resend uncertain operations; ask the user when confirmation is needed."
+		promptText = conversationContext
+	}
 	if *review {
 		promptText += "\n\nAct as the planner. Give the coder a concise plan for this request."
 		promptText += "\n\n" + localQuestionInstruction("user")
@@ -406,7 +412,7 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 					return reportLocalErrors(stderr, err, adapter.Close())
 				}
 			}
-			reviewErr := reviewLocalJob(ctx, adapter, coderAdapter, request, start.SessionID, conversationContext, plan, reviewDir, reviewSources, *consult, *allowTools, stderr, askHuman, record)
+			reviewErr := reviewLocalJob(ctx, adapter, coderAdapter, request, start.SessionID, conversationContext, plan, reviewDir, reviewSources, *consult, *allowTools, *pauseAfterCoder, stderr, askHuman, record)
 			var coderCloseErr error
 			if coderAdapter != adapter {
 				coderCloseErr = coderAdapter.Close()
@@ -420,7 +426,9 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 			if code := finish(); code != 0 {
 				return code
 			}
-			if product {
+			if *pauseAfterCoder {
+				fmt.Fprintln(stdout, "Paused after Coder; verify the working directory and child processes before continuing the same Job.")
+			} else if product {
 				fmt.Fprintln(stdout, "Local collaboration saved. Review the feedback above; no Job completion was recorded.")
 			} else {
 				fmt.Fprintln(stdout, "Local Job conversation saved (not an authorized Job execution)")
@@ -492,7 +500,7 @@ func reportLocalErrors(stderr io.Writer, errs ...error) int {
 	return 1
 }
 
-func reviewLocalJob(ctx context.Context, adapter, coderAdapter *provider.ACPAdapter, request provider.StartRequest, planner, jobContext, plan, workingDir string, reviewSources []string, consult, allowTools bool, stderr io.Writer, askHuman func(string) (string, error), record func(string, string) error) (resultErr error) {
+func reviewLocalJob(ctx context.Context, adapter, coderAdapter *provider.ACPAdapter, request provider.StartRequest, planner, jobContext, plan, workingDir string, reviewSources []string, consult, allowTools, pauseAfterCoder bool, stderr io.Writer, askHuman func(string) (string, error), record func(string, string) error) (resultErr error) {
 	evidenceReport := "In your report, list changed files, relevant code/spec/acceptance sources you actually inspected, a concise evidence excerpt for each, and checks; state explicitly when a source was unavailable."
 	prompt := "Act as the coder. Work on this request using the plan; provide your complete work as text. " + evidenceReport
 	finish := "Continue and provide your complete work as text. " + evidenceReport
@@ -553,6 +561,13 @@ func reviewLocalJob(ctx context.Context, adapter, coderAdapter *provider.ACPAdap
 	}
 	if err := record("Coder work:", draft); err != nil {
 		return err
+	}
+	if pauseAfterCoder {
+		changes, err := baseline.diff(ctx)
+		if err != nil {
+			return err
+		}
+		return record("Paused workspace changes (historical snapshot):", changes)
 	}
 	reviewEvidence, allSourcesAvailable, err := captureLocalReviewEvidence(ctx, workingDir, reviewSources)
 	if err != nil {
