@@ -305,15 +305,13 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	defer fmt.Fprintln(stderr, "Provider child processes may still modify the working directory; keep it isolated and do not resume or start another Job until their status is verified.")
 	start, runErr := adapter.Start(ctx, request, nil)
 	if runErr != nil {
-		_ = adapter.Close()
-		return report(stderr, runErr)
+		return reportLocalErrors(stderr, runErr, adapter.Close())
 	}
 	result, resultErr := adapter.Result(ctx, provider.ResultRequest{
 		OperationID: start.OperationID, SessionID: start.SessionID,
 	}, nil)
 	if resultErr != nil {
-		_ = adapter.Close()
-		return report(stderr, resultErr)
+		return reportLocalErrors(stderr, resultErr, adapter.Close())
 	}
 	if *consult || *review {
 		replyToID := question.Message.ID
@@ -336,8 +334,7 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 		}
 		if *review {
 			if err := record("Planner plan:", result.Content); err != nil {
-				_ = adapter.Close()
-				return report(stderr, err)
+				return reportLocalErrors(stderr, err, adapter.Close())
 			}
 			coderAdapter := adapter
 			if *allowTools {
@@ -347,20 +344,19 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 				coderConfig.Identity.ConfigurationSHA256 = sha256Hex(configurationHash + "\nallow-coder-tools")
 				coderAdapter, err = provider.NewACPAdapter(coderConfig)
 				if err != nil {
-					_ = adapter.Close()
-					return report(stderr, err)
+					return reportLocalErrors(stderr, err, adapter.Close())
 				}
 			}
 			reviewErr := reviewLocalJob(ctx, adapter, coderAdapter, request, start.SessionID, conversationContext, result.Content, workingDir, reviewSources, *consult, *allowTools, stderr, record)
+			var coderCloseErr error
 			if coderAdapter != adapter {
-				reviewErr = errors.Join(reviewErr, coderAdapter.Close())
+				coderCloseErr = coderAdapter.Close()
 			}
-			if reviewErr != nil {
-				_ = adapter.Close()
-				return report(stderr, reviewErr)
+			if reviewErr != nil || coderCloseErr != nil {
+				return reportLocalErrors(stderr, reviewErr, coderCloseErr, adapter.Close())
 			}
 			if err := adapter.Close(); err != nil {
-				return report(stderr, fmt.Errorf("%s process did not close cleanly", cliName))
+				return report(stderr, fmt.Errorf("%s process did not close cleanly: %w", cliName, err))
 			}
 			if product {
 				fmt.Fprintln(stdout, "Local collaboration saved. Review the feedback above; no Job completion was recorded.")
@@ -370,20 +366,17 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 			return 0
 		}
 		if err := record("Main agent question:", result.Content); err != nil {
-			_ = adapter.Close()
-			return report(stderr, err)
+			return reportLocalErrors(stderr, err, adapter.Close())
 		}
 		final, err := consultAgent(ctx, adapter, request, start.SessionID, conversationContext, result.Content, record)
 		if err != nil {
-			_ = adapter.Close()
-			return report(stderr, err)
+			return reportLocalErrors(stderr, err, adapter.Close())
 		}
 		if err := record("Main agent answer:", final); err != nil {
-			_ = adapter.Close()
-			return report(stderr, err)
+			return reportLocalErrors(stderr, err, adapter.Close())
 		}
 		if err := adapter.Close(); err != nil {
-			return report(stderr, fmt.Errorf("%s process did not close cleanly", cliName))
+			return report(stderr, fmt.Errorf("%s process did not close cleanly: %w", cliName, err))
 		}
 		fmt.Fprintln(stdout, "Local Job conversation saved (not an authorized Job execution)")
 		return 0
@@ -403,11 +396,11 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 	closeErr := adapter.Close()
 	if closeErr != nil {
-		closeErr = fmt.Errorf("%s process did not close cleanly", cliName)
+		closeErr = fmt.Errorf("%s process did not close cleanly: %w", cliName, closeErr)
 	}
 	fmt.Fprintf(stdout, "Provider: %s\nSession: %s\n\n%s\n", identity.ProviderID, start.SessionID, result.Content)
 	if saveErr != nil {
-		return report(stderr, errors.Join(saveErr, closeErr))
+		return reportLocalErrors(stderr, saveErr, closeErr)
 	}
 	if communication != nil {
 		fmt.Fprintln(stdout, "\nLocal Job conversation saved (not an authorized Job execution)")
@@ -416,6 +409,15 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 		return report(stderr, closeErr)
 	}
 	return 0
+}
+
+func reportLocalErrors(stderr io.Writer, errs ...error) int {
+	for _, err := range errs {
+		if err != nil {
+			report(stderr, err)
+		}
+	}
+	return 1
 }
 
 func reviewLocalJob(ctx context.Context, adapter, coderAdapter *provider.ACPAdapter, request provider.StartRequest, planner, jobContext, plan, workingDir string, reviewSources []string, consult, allowTools bool, stderr io.Writer, record func(string, string) error) (resultErr error) {

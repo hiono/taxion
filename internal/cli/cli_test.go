@@ -1327,39 +1327,46 @@ func TestDevProviderUsesLocalJobRequestWhenPromptOmitted(t *testing.T) {
 }
 
 func TestDevProviderConversationPreservesAnswerWhenCloseFails(t *testing.T) {
-	helper := fakeOpenCode(t)
-	work := t.TempDir()
-	if err := os.WriteFile(filepath.Join(work, "close-fail"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(t.TempDir(), "jobs.sqlite")
-	var stdout, stderr bytes.Buffer
-	if code := Run(context.Background(), []string{"dev", "job", "create", "--store", path,
-		"--request", "Original task"}, &stdout, &stderr, VersionInfo{}); code != 0 {
-		t.Fatalf("create exit=%d, stderr=%q", code, stderr.String())
-	}
-	jobID := strings.TrimPrefix(strings.Split(stdout.String(), "\n")[1], "ID: ")
-	stdout.Reset()
-	stderr.Reset()
-	code := Run(context.Background(), []string{"dev", "provider", "run", "--provider", "opencode",
-		"--command", helper, "--working-directory", work, "--store", path, "--job", jobID,
-		"--prompt", "hello"}, &stdout, &stderr, VersionInfo{})
-	if code != 1 || !strings.Contains(stderr.String(), "did not close cleanly") ||
-		!strings.Contains(stdout.String(), "Local Job conversation saved") {
-		t.Fatalf("exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
-	}
-	database, err := store.Open(context.Background(), path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
-	job, err := database.GetJob(context.Background(), jobID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(job.JobMessages) != 2 || job.JobMessages[1].Body != "hello from ACP" ||
-		job.JobMessages[1].ReplyToMessageID != job.JobMessages[0].ID {
-		t.Fatalf("stored conversation=%#v", job.JobMessages)
+	for _, failure := range []string{"close-fail", "close-exit-fail"} {
+		t.Run(failure, func(t *testing.T) {
+			helper := fakeOpenCode(t)
+			work := t.TempDir()
+			if err := os.WriteFile(filepath.Join(work, failure), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "jobs.sqlite")
+			var stdout, stderr bytes.Buffer
+			if code := Run(context.Background(), []string{"dev", "job", "create", "--store", path,
+				"--request", "Original task"}, &stdout, &stderr, VersionInfo{}); code != 0 {
+				t.Fatalf("create exit=%d, stderr=%q", code, stderr.String())
+			}
+			jobID := strings.TrimPrefix(strings.Split(stdout.String(), "\n")[1], "ID: ")
+			stdout.Reset()
+			stderr.Reset()
+			code := Run(context.Background(), []string{"dev", "provider", "run", "--provider", "opencode",
+				"--command", helper, "--working-directory", work, "--store", path, "--job", jobID,
+				"--prompt", "hello"}, &stdout, &stderr, VersionInfo{})
+			if code != 1 || !strings.Contains(stderr.String(), "did not close cleanly") ||
+				!strings.Contains(stdout.String(), "Local Job conversation saved") {
+				t.Fatalf("exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
+			}
+			if failure == "close-exit-fail" && !strings.Contains(stderr.String(), "ACP process exited unsuccessfully") {
+				t.Fatalf("missing process-exit diagnostic: %q", stderr.String())
+			}
+			database, err := store.Open(context.Background(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer database.Close()
+			job, err := database.GetJob(context.Background(), jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(job.JobMessages) != 2 || job.JobMessages[1].Body != "hello from ACP" ||
+				job.JobMessages[1].ReplyToMessageID != job.JobMessages[0].ID {
+				t.Fatalf("stored conversation=%#v", job.JobMessages)
+			}
+		})
 	}
 }
 
@@ -1906,6 +1913,10 @@ func TestDevProviderConversationRetainsInputOnProviderFailure(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("provider failure exit=%d, stdout=%q", code, stdout.String())
 	}
+	if !strings.Contains(stderr.String(), "Provider operation failed (unknown)") ||
+		!strings.Contains(stderr.String(), "ACP process exited unsuccessfully") {
+		t.Fatalf("missing operation or process diagnostic: %q", stderr.String())
+	}
 	if _, err := os.Stat(filepath.Join(work, "prompt-reached")); err != nil {
 		t.Fatalf("provider did not receive the prompt: %v", err)
 	}
@@ -1920,6 +1931,15 @@ func TestDevProviderConversationRetainsInputOnProviderFailure(t *testing.T) {
 	}
 	if len(job.JobMessages) != 1 || job.JobMessages[0].Body != "simulate provider failure" {
 		t.Fatalf("stored conversation=%#v", job.JobMessages)
+	}
+}
+
+func TestReportLocalErrorsPreservesCloseDiagnostic(t *testing.T) {
+	var stderr bytes.Buffer
+	if code := reportLocalErrors(&stderr, store.ErrNotFound, errors.New("ACP process exited unsuccessfully")); code != 1 ||
+		!strings.Contains(stderr.String(), "Job not found") ||
+		!strings.Contains(stderr.String(), "ACP process exited unsuccessfully") {
+		t.Fatalf("exit=%d, stderr=%q", code, stderr.String())
 	}
 }
 
@@ -2262,6 +2282,9 @@ func TestDevProviderACPHelper(t *testing.T) {
 	}
 	if _, err := os.Stat("close-fail"); err == nil {
 		time.Sleep(3 * time.Second)
+	}
+	if _, err := os.Stat("close-exit-fail"); err == nil {
+		os.Exit(1)
 	}
 	os.Exit(0)
 }

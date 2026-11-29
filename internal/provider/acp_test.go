@@ -53,8 +53,19 @@ func TestACPHelperProcess(t *testing.T) {
 		if json.Unmarshal(scanner.Bytes(), &request) != nil {
 			continue
 		}
+		if acpHelperSetting("error-method") == request.Method && len(request.ID) > 0 {
+			write(map[string]any{"jsonrpc": "2.0", "id": request.ID, "error": map[string]any{"code": -32000, "message": "synthetic error"}})
+			continue
+		}
 		switch request.Method {
 		case "initialize":
+			if acpHelperSetting("flood-before-exit") == "1" {
+				for i := 0; i < 257; i++ {
+					write(map[string]any{"jsonrpc": "2.0", "method": "session/update",
+						"params": map[string]any{"update": map[string]string{"sessionUpdate": "agent_message_chunk"}}})
+				}
+				os.Exit(0)
+			}
 			if signalPath := acpHelperSetting("signal"); signalPath != "" {
 				file, openErr := os.OpenFile(signalPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 				if openErr == nil {
@@ -188,6 +199,10 @@ func TestACPHelperProcess(t *testing.T) {
 				}
 			}
 			if exit := acpHelperSetting("exit"); exit != "" && promptText == exit {
+				if acpHelperSetting("exit-code") == "1" {
+					write(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": map[string]string{"stopReason": stopReason}})
+					os.Exit(1)
+				}
 				child := exec.Command(os.Args[0], "-test.run=TestACPHelperProcess")
 				child.Env = append(os.Environ(), "TAXION_ACP_HOLD_STDOUT=1")
 				child.Stdout = os.Stdout
@@ -209,6 +224,134 @@ func TestACPHelperProcess(t *testing.T) {
 		case "session/cancel":
 			// Cancellation is a notification and has no response.
 		}
+	}
+	if acpHelperSetting("delay-close") == "1" {
+		time.Sleep(5 * time.Second)
+	}
+	if acpHelperSetting("exit-code") == "1" {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+func TestACPCloseConfirmsTerminatedProcess(t *testing.T) {
+	t.Setenv("TAXION_ACP_HELPER", "1;delay-close=1")
+	adapter := newACPTestAdapter(t)
+	start, err := adapter.Start(context.Background(), newACPTestStartRequest("start", "role_close_timeout"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter.mu.Lock()
+	session := adapter.byID[start.SessionID]
+	adapter.mu.Unlock()
+	if session == nil {
+		t.Fatal("started session not found")
+	}
+	err = adapter.Close()
+	if !errors.Is(err, errACPProcessTerminated) || !strings.Contains(err.Error(), "shutdown timed out") ||
+		strings.Contains(err.Error(), "exit unconfirmed") {
+		t.Fatalf("Close = %v, want confirmed interruption", err)
+	}
+	select {
+	case <-session.process.done:
+	default:
+		t.Fatal("process exit was not confirmed")
+	}
+}
+
+func TestACPProcessExitUnblocksFullUpdateQueue(t *testing.T) {
+	t.Setenv("TAXION_ACP_HELPER", "1;flood-before-exit=1")
+	adapter := newACPTestAdapter(t)
+	defer adapter.Close()
+	process, err := adapter.startProcess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		process.terminate()
+		<-process.done
+	}()
+	process.beginUpdateConsumer()
+	if err := process.notify(context.Background(), "initialize", map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-process.done:
+		if !errors.Is(process.exitErr, errACPOutputUnconfirmed) ||
+			errors.Is(process.exitErr, errACPProcessFailed) || errors.Is(process.exitErr, errACPProcessTerminated) {
+			t.Fatalf("exit diagnostic = %v, want unconfirmed output without process failure", process.exitErr)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("exited peer remained blocked behind full update queue")
+	}
+}
+
+func TestACPAdapterReportsUnsuccessfulProcessExit(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		settings string
+		waitExit bool
+	}{
+		{"exit-after-response", "1;exit=exit;exit-code=1", true},
+		{"exit-on-close", "1;exit-code=1", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("TAXION_ACP_HELPER", test.settings)
+			adapter := newACPTestAdapter(t)
+			start, err := adapter.Start(context.Background(), newACPTestStartRequest("start", "role_exit_failure"), nil)
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			if test.waitExit {
+				adapter.mu.Lock()
+				session := adapter.byID[start.SessionID]
+				if session == nil {
+					session = adapter.detached[start.SessionID]
+				}
+				adapter.mu.Unlock()
+				if session == nil {
+					t.Fatal("completed response was not retained")
+				}
+				prompt := "exit"
+				_, _ = adapter.Send(context.Background(), TurnRequest{
+					OperationID: "operation_exit", TurnID: "turn_exit", SessionID: start.SessionID,
+					Prompt: prompt, PromptSHA256: sha256Hex(prompt), Deadline: time.Now().Add(8 * time.Second),
+				}, nil)
+				<-session.process.done
+			}
+			for i := 0; i < 2; i++ {
+				if err := adapter.Close(); !errors.Is(err, errACPProcessFailed) {
+					t.Fatalf("Close #%d = %v, want unsuccessful exit", i+1, err)
+				}
+			}
+		})
+	}
+}
+
+func TestACPStartFailureCannotBeReplayed(t *testing.T) {
+	for _, method := range []string{"initialize", "session/new", "session/prompt"} {
+		t.Run(method, func(t *testing.T) {
+			signal := filepath.Join(t.TempDir(), "initialize")
+			t.Setenv("TAXION_ACP_HELPER", "1;error-method="+method+";signal="+signal)
+			adapter := newACPTestAdapter(t)
+			defer adapter.Close()
+			request := newACPTestStartRequest("start", "role_failure")
+			_, err := adapter.Start(context.Background(), request, nil)
+			var operationErr *OperationError
+			if !errors.As(err, &operationErr) || operationErr.Class != FailureAmbiguous ||
+				operationErr.Code != OperationCodeUnknown {
+				t.Fatalf("Start error = %v; want ambiguous UNKNOWN", err)
+			}
+			if _, err := adapter.Start(context.Background(), request, nil); err == nil {
+				t.Fatalf("unconfirmed Start was replayed: %v", err)
+			}
+			if method != "initialize" {
+				data, err := os.ReadFile(signal)
+				if err != nil || string(data) != "initialize\n" {
+					t.Fatalf("unconfirmed Start launched another peer: %q, %v", data, err)
+				}
+			}
+		})
 	}
 }
 
@@ -933,7 +1076,7 @@ func TestACPAdapterCloseDuringStartDoesNotPublishOperationCache(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if err := adapter.Close(); err != nil {
+	if err := adapter.Close(); err != nil && !errors.Is(err, errACPProcessTerminated) {
 		t.Fatalf("Close during Start: %v", err)
 	}
 	if err := <-startResult; err == nil {
@@ -993,6 +1136,36 @@ func TestACPAdapterCloseCanConfirmAfterUnconfirmedExit(t *testing.T) {
 	}
 	if err := adapter.Close(); err != nil {
 		t.Fatalf("Close retry after confirmed process exit: %v", err)
+	}
+}
+
+func TestACPAdapterCloseRetainsInterruptionAfterExitIsConfirmed(t *testing.T) {
+	adapter := newACPTestAdapter(t)
+	process := &acpProcess{done: make(chan struct{}), stop: make(chan struct{})}
+	if err := adapter.trackProcess(process); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.Close(); err == nil || !strings.Contains(err.Error(), "exit unconfirmed") {
+		t.Fatalf("first Close = %v, want unconfirmed exit", err)
+	}
+	process.exitErr = errACPProcessTerminated
+	close(process.done)
+	deadline := time.Now().Add(time.Second)
+	for {
+		adapter.mu.Lock()
+		remaining := len(adapter.processes)
+		adapter.mu.Unlock()
+		if remaining == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("process registry did not drain")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	err := adapter.Close()
+	if !errors.Is(err, errACPProcessTerminated) || strings.Contains(err.Error(), "exit unconfirmed") {
+		t.Fatalf("second Close = %v, want confirmed interruption", err)
 	}
 }
 
@@ -1161,18 +1334,39 @@ func TestACPAdapterStopDoesNotWaitForBlockedWrite(t *testing.T) {
 }
 
 func TestACPAdapterCloseReapsCLIWhenDescendantKeepsStdoutOpen(t *testing.T) {
-	t.Setenv("TAXION_ACP_HELPER", "1;exit=exit")
-	adapter := newACPTestAdapter(t)
-	request := newACPTestStartRequest("exit", "role_execution_pipe")
-	if _, err := adapter.Start(context.Background(), request, nil); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	started := time.Now()
-	if err := adapter.Close(); err != nil {
-		t.Fatalf("Close after CLI exit: %v", err)
-	}
-	if elapsed := time.Since(started); elapsed > 1750*time.Millisecond {
-		t.Fatalf("Close waited for descendant-held stdout: %s", elapsed)
+	for _, waitForTracker := range []bool{false, true} {
+		t.Run(strconv.FormatBool(waitForTracker), func(t *testing.T) {
+			t.Setenv("TAXION_ACP_HELPER", "1;exit=exit")
+			adapter := newACPTestAdapter(t)
+			request := newACPTestStartRequest("exit", "role_execution_pipe")
+			if _, err := adapter.Start(context.Background(), request, nil); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			if waitForTracker {
+				deadline := time.Now().Add(4 * time.Second)
+				for {
+					adapter.mu.Lock()
+					tracked := len(adapter.processes)
+					adapter.mu.Unlock()
+					if tracked == 0 {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("process tracker did not finish")
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
+			started := time.Now()
+			for i := 0; i < 2; i++ {
+				if err := adapter.Close(); !errors.Is(err, errACPOutputUnconfirmed) {
+					t.Fatalf("Close #%d accepted stdout that remained open: %v", i+1, err)
+				}
+			}
+			if elapsed := time.Since(started); elapsed > 1750*time.Millisecond {
+				t.Fatalf("Close waited for descendant-held stdout: %s", elapsed)
+			}
+		})
 	}
 }
 
@@ -1306,7 +1500,7 @@ func TestACPAdapterKeepsOperationIDReservedUntilInitialPromptCompletes(t *testin
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if err := adapter.Close(); err != nil {
+	if err := adapter.Close(); err != nil && !errors.Is(err, errACPProcessTerminated) {
 		t.Fatalf("Close: %v", err)
 	}
 	select {

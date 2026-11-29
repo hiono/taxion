@@ -27,6 +27,10 @@ const (
 
 var errACPWriteNotDispatched = errors.New("ACP request was cancelled before dispatch")
 
+var errACPProcessFailed = errors.New("ACP process exited unsuccessfully")
+var errACPProcessTerminated = errors.New("ACP process was interrupted; operation outcome may be unknown")
+var errACPOutputUnconfirmed = errors.New("ACP stdout did not finish draining after process exit")
+
 const maxACPQueuedUpdateBytes = 8 * 1024 * 1024
 
 // ACPConfig selects one Copilot CLI ACP process for each RoleExecution.
@@ -50,24 +54,27 @@ var allowedACPEnvironment = map[string]struct{}{
 }
 
 type ACPAdapter struct {
-	config                ACPConfig
-	mu                    sync.Mutex
-	closed                bool
-	closeDone             chan struct{}
-	closeErr              error
-	byRole                map[string]*acpSession
-	byID                  map[string]*acpSession
-	detached              map[string]*acpSession
-	byOp                  map[string]StartResult
-	retiredOps            map[string]struct{}
-	startingRole          map[string]*acpStartReservation
-	startingOp            map[string]*acpStartReservation
-	processes             map[*acpProcess]struct{}
-	resultCache           map[string]acpResultCacheEntry
-	resultCacheBytes      int64
-	resultCacheLimit      int64
-	resultCacheEntryLimit int
-	resultRetention       time.Duration
+	config                   ACPConfig
+	mu                       sync.Mutex
+	closed                   bool
+	closeDone                chan struct{}
+	closeErr                 error
+	processFailed            bool
+	processTerminated        bool
+	processOutputUnconfirmed bool
+	byRole                   map[string]*acpSession
+	byID                     map[string]*acpSession
+	detached                 map[string]*acpSession
+	byOp                     map[string]StartResult
+	retiredOps               map[string]struct{}
+	startingRole             map[string]*acpStartReservation
+	startingOp               map[string]*acpStartReservation
+	processes                map[*acpProcess]struct{}
+	resultCache              map[string]acpResultCacheEntry
+	resultCacheBytes         int64
+	resultCacheLimit         int64
+	resultCacheEntryLimit    int
+	resultRetention          time.Duration
 }
 
 type acpResultCacheEntry struct {
@@ -99,6 +106,7 @@ type acpSession struct {
 type acpProcess struct {
 	cmd               *exec.Cmd
 	stdin             io.WriteCloser
+	exitErr           error
 	allowToolRequests bool
 	pending           sync.Map
 	updates           chan json.RawMessage
@@ -286,9 +294,25 @@ func (a *ACPAdapter) Start(ctx context.Context, request StartRequest, _ Credenti
 	a.startingRole[request.RoleExecutionID] = reservation
 	a.startingOp[request.OperationID] = reservation
 	a.mu.Unlock()
+	var process *acpProcess
+	started := false
 	defer func() {
 		cancel()
 		close(reservation.done)
+		if process != nil && !started {
+			a.mu.Lock()
+			a.retiredOps[request.OperationID] = struct{}{}
+			a.mu.Unlock()
+			select {
+			case <-process.done:
+			default:
+				go func() {
+					<-process.done
+					a.releaseStartReservation(request.RoleExecutionID, request.OperationID, reservation)
+				}()
+				return
+			}
+		}
 		a.releaseStartReservation(request.RoleExecutionID, request.OperationID, reservation)
 	}()
 	process, err := a.startProcess()
@@ -429,6 +453,7 @@ func (a *ACPAdapter) Start(ctx context.Context, request StartRequest, _ Credenti
 			}
 			a.retiredOps[request.OperationID] = struct{}{}
 			a.mu.Unlock()
+			started = true
 			return result, nil
 		}
 		a.mu.Unlock()
@@ -440,6 +465,7 @@ func (a *ACPAdapter) Start(ctx context.Context, request StartRequest, _ Credenti
 		delete(a.startingOp, request.OperationID)
 	}
 	a.mu.Unlock()
+	started = true
 	return result, nil
 }
 
@@ -483,6 +509,15 @@ func (a *ACPAdapter) trackProcess(process *acpProcess) error {
 		}
 		process.releaseTransportBuffers()
 		a.mu.Lock()
+		if errors.Is(process.exitErr, errACPProcessFailed) {
+			a.processFailed = true
+		}
+		if errors.Is(process.exitErr, errACPProcessTerminated) {
+			a.processTerminated = true
+		}
+		if errors.Is(process.exitErr, errACPOutputUnconfirmed) {
+			a.processOutputUnconfirmed = true
+		}
 		delete(a.processes, process)
 		for _, session := range sessions {
 			if a.byID[session.sessionID] == session {
@@ -909,7 +944,17 @@ func (a *ACPAdapter) Close() error {
 			a.closeErr = nil
 			err = nil
 		}
+		failed, terminated, outputUnconfirmed := a.processFailed, a.processTerminated, a.processOutputUnconfirmed
 		a.mu.Unlock()
+		if failed && !errors.Is(err, errACPProcessFailed) {
+			err = errors.Join(err, errACPProcessFailed)
+		}
+		if terminated && !errors.Is(err, errACPProcessTerminated) {
+			err = errors.Join(err, errACPProcessTerminated)
+		}
+		if outputUnconfirmed && !errors.Is(err, errACPOutputUnconfirmed) {
+			err = errors.Join(err, errACPOutputUnconfirmed)
+		}
 		return err
 	}
 	a.closed = true
@@ -976,6 +1021,15 @@ func (a *ACPAdapter) Close() error {
 	closeProcesses(lateProcesses)
 
 	a.mu.Lock()
+	if a.processFailed && !errors.Is(joined, errACPProcessFailed) {
+		joined = errors.Join(joined, errACPProcessFailed)
+	}
+	if a.processTerminated && !errors.Is(joined, errACPProcessTerminated) {
+		joined = errors.Join(joined, errACPProcessTerminated)
+	}
+	if a.processOutputUnconfirmed && !errors.Is(joined, errACPOutputUnconfirmed) {
+		joined = errors.Join(joined, errACPOutputUnconfirmed)
+	}
 	a.closeErr = joined
 	close(closeDone)
 	a.mu.Unlock()
@@ -1060,7 +1114,12 @@ func (a *ACPAdapter) startProcess() (*acpProcess, error) {
 	process.readerStarted.Store(true)
 	go process.read(stdoutRead)
 	go func() {
-		_ = command.Wait()
+		if err := command.Wait(); err != nil {
+			process.exitErr = errACPProcessFailed
+			if command.ProcessState.ExitCode() == -1 {
+				process.exitErr = errACPProcessTerminated
+			}
+		}
 		// Preserve buffered protocol replies, but do not let a descendant that
 		// inherited stdout retain the process lifecycle or isolated HOME forever.
 		timer := time.NewTimer(250 * time.Millisecond)
@@ -1068,8 +1127,15 @@ func (a *ACPAdapter) startProcess() (*acpProcess, error) {
 		select {
 		case <-process.readerDone:
 		case <-timer.C:
-			_ = stdoutRead.Close()
-			<-process.readerDone
+			select {
+			case <-process.readerDone:
+			default:
+				process.exitErr = errors.Join(process.exitErr, errACPOutputUnconfirmed)
+				// Closing stdout alone cannot wake a reader waiting for queue space.
+				process.terminate()
+				_ = stdoutRead.Close()
+				<-process.readerDone
+			}
 		}
 		_ = stdoutRead.Close()
 		cleanupHome()
@@ -1578,12 +1644,42 @@ func (p *acpProcess) close(ctx context.Context) error {
 	defer timer.Stop()
 	select {
 	case <-p.done:
-		return nil
+		return p.exitErr
 	case <-ctx.Done():
 		p.terminate()
 		return ctx.Err()
 	case <-timer.C:
+		select {
+		case <-p.done:
+			return p.exitErr
+		default:
+		}
 		p.terminate()
-		return errors.New("ACP process termination requested; exit unconfirmed")
+		confirmation := time.NewTimer(time.Second)
+		defer confirmation.Stop()
+		select {
+		case <-p.done:
+			if p.exitErr != nil {
+				return fmt.Errorf("ACP shutdown timed out before exit was confirmed: %w", p.exitErr)
+			}
+			return p.exitErr
+		case <-ctx.Done():
+			select {
+			case <-p.done:
+				return errors.Join(ctx.Err(), p.exitErr)
+			default:
+			}
+			return errors.Join(ctx.Err(), errors.New("ACP process termination requested; exit unconfirmed"))
+		case <-confirmation.C:
+			select {
+			case <-p.done:
+				if p.exitErr != nil {
+					return fmt.Errorf("ACP shutdown timed out before exit was confirmed: %w", p.exitErr)
+				}
+				return nil
+			default:
+			}
+			return errors.New("ACP process termination requested; exit unconfirmed")
+		}
 	}
 }
