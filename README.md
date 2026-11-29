@@ -73,7 +73,7 @@ OpenCodeでは送信前にACP Sessionが`opencode/big-pickle`を選択中と報�
 
 JobはSQLiteへtransactionで保存し、Command receiptとpayload hashを照合します。既定の保存先はOSのユーザー設定ディレクトリ配下の taxion/jobs.sqlite です。`--store` で保存先を明示できます。
 
-保存形式はschema version 3です。Taxionのversion 1・2は移行せず拒否するため、以前のデータを残す場合は別の`--store`を指定してください。利用量の確認と制限はProviderに任せ、Taxionには記録しません。
+保存形式はschema version 5です。旧版からの更新前に旧Taxionプロセスを停止し、DBをバックアップしてください。version 3はDBを開いたとき自動更新され、旧版では開けなくなります。会話のある旧ローカルJobは、正常終了済みでも会話は読めますが、同じJobでのProvider実行はできません。[更新・バックアップ手順](docs/usage.md#保存先)と未完了Jobの制約を確認してください。利用量の確認と制限はProviderに任せ、Taxionには記録しません。
 
 UnixではSQLiteを開く前にデータベースと既存のjournalファイルの権限を所有者のみの読み書きに制限します。保存先には、ほかのユーザーがファイルを置き換えられないディレクトリを指定してください。
 
