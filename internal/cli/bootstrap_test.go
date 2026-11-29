@@ -33,7 +33,10 @@ func TestInitInstallsSkillWithoutOverwriting(t *testing.T) {
 	if err != nil || execErr != nil || jsonErr != nil || binaryErr != nil || !bytes.Contains(content, pathJSON) || !bytes.Contains(content, []byte(fmt.Sprintf("%x", hash))) || !bytes.Contains(content, agentSkill) {
 		t.Fatalf("skill content: %q, err: %v", content, err)
 	}
-	for _, guidance := range []string{"do not add `--review`", "`--review-source <path>`", "does not record Job completion"} {
+	for _, guidance := range []string{"do not add `--review`", "`--review-source <path>`", "does not record Job completion",
+		"private FIFO", `3>&-`, "ask the user", "confirm the displayed preview", "Never invent an answer",
+		"Planner cannot inspect the working repository", "relevant requirements, identifiers, and known constraints",
+		"approved for provider disclosure"} {
 		if !bytes.Contains(content, []byte(guidance)) {
 			t.Fatalf("generated skill missing guidance %q", guidance)
 		}
