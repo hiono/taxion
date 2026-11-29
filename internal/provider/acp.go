@@ -33,21 +33,36 @@ var errACPOutputUnconfirmed = errors.New("ACP stdout did not finish draining aft
 var errACPStdoutClosed = errors.New("ACP stdout closed")
 var errACPTransportFailed = errors.New("ACP transport failed")
 
+// ErrACPInvalidForm identifies a schema the form handler cannot present.
+var ErrACPInvalidForm = errors.New("invalid or unsupported ACP form schema")
+
 const maxACPQueuedUpdateBytes = 8 * 1024 * 1024
 
 // ACPConfig selects one Copilot CLI ACP process for each RoleExecution.
 // Tool permission requests are denied by default; this adapter does not infer
 // Job authority from ACP prompts or tool metadata.
 type ACPConfig struct {
-	Command           string
-	Args              []string
-	WorkingDirectory  string
-	HomeDirectory     string
-	Identity          Identity
-	RequiredModel     string
-	AllowToolRequests bool
+	Command             string
+	Args                []string
+	WorkingDirectory    string
+	HomeDirectory       string
+	Identity            Identity
+	RequiredModel       string
+	AllowToolRequests   bool
+	FormRoleExecutionID string
+	FormHandler         func(context.Context, FormRequest) (FormResponse, error)
 	// Environment lists non-secret host variables explicitly passed to the CLI.
 	Environment []string
+}
+
+type FormRequest struct {
+	Message         string          `json:"message"`
+	RequestedSchema json.RawMessage `json:"requestedSchema"`
+}
+
+type FormResponse struct {
+	Action  string         `json:"action"`
+	Content map[string]any `json:"content,omitempty"`
 }
 
 var allowedACPEnvironment = map[string]struct{}{
@@ -108,6 +123,9 @@ type acpProcess struct {
 	stdin             io.WriteCloser
 	exitErr           error
 	allowToolRequests bool
+	formHandler       func(context.Context, FormRequest) (FormResponse, error)
+	formContext       context.Context
+	cancelForms       context.CancelFunc
 	pending           sync.Map
 	updates           chan json.RawMessage
 	done              chan struct{}
@@ -144,6 +162,10 @@ func NewACPAdapter(config ACPConfig) (*ACPAdapter, error) {
 	config.Environment = append([]string(nil), config.Environment...)
 	if config.Command == "" || config.WorkingDirectory == "" {
 		return nil, errors.New("ACP command and working directory are required")
+	}
+	if (config.FormHandler == nil) != (config.FormRoleExecutionID == "") ||
+		config.FormRoleExecutionID != "" && !validIdentifier(config.FormRoleExecutionID) {
+		return nil, errors.New("ACP form handler requires one role execution")
 	}
 	if err := config.Identity.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid ACP Provider identity: %w", err)
@@ -315,7 +337,11 @@ func (a *ACPAdapter) Start(ctx context.Context, request StartRequest, _ Credenti
 		}
 		a.releaseStartReservation(request.RoleExecutionID, request.OperationID, reservation)
 	}()
-	process, err := a.startProcess()
+	var formHandler func(context.Context, FormRequest) (FormResponse, error)
+	if request.RoleExecutionID == a.config.FormRoleExecutionID {
+		formHandler = a.config.FormHandler
+	}
+	process, err := a.startProcess(formHandler)
 	if err != nil {
 		return StartResult{}, err
 	}
@@ -323,10 +349,14 @@ func (a *ACPAdapter) Start(ctx context.Context, request StartRequest, _ Credenti
 		return StartResult{}, err
 	}
 	closeOnFailure := func() { _ = process.close(operationCtx) }
+	clientCapabilities := map[string]any{}
+	if formHandler != nil {
+		clientCapabilities["elicitation"] = map[string]any{"form": map[string]any{}}
+	}
 	initialized, err := process.call(operationCtx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientInfo":         map[string]string{"name": "taxion", "version": "0.1"},
-		"clientCapabilities": map[string]any{},
+		"clientCapabilities": clientCapabilities,
 	}, nil)
 	if err != nil {
 		closeOnFailure()
@@ -435,7 +465,7 @@ func (a *ACPAdapter) Start(ctx context.Context, request StartRequest, _ Credenti
 		// Detaching here would allow a replacement Start while this CLI is alive.
 		session.stopping.Store(true)
 		session.process.terminate()
-		return StartResult{}, &OperationError{Class: FailureAmbiguous, Code: OperationCodeUnknown}
+		return StartResult{}, errors.Join(&OperationError{Class: FailureAmbiguous, Code: OperationCodeUnknown}, initialErr)
 	}
 	a.mu.Lock()
 	if a.closed || session.stopping.Load() {
@@ -652,14 +682,64 @@ func (a *ACPAdapter) send(ctx context.Context, session *acpSession, request Turn
 	}
 
 	var output strings.Builder
+	var lastMessageID string
+	var lastMessageStart int
 	var childSessionSeen atomic.Bool
 	onUpdate := func(raw json.RawMessage) error {
+		var incoming acpMessage
+		if err := json.Unmarshal(raw, &incoming); err != nil {
+			return errors.New("invalid ACP message")
+		}
+		if incoming.Method == "elicitation/create" {
+			var form struct {
+				Mode      string `json:"mode"`
+				SessionID string `json:"sessionId"`
+				FormRequest
+			}
+			if session.process.formHandler == nil || json.Unmarshal(incoming.Params, &form) != nil ||
+				form.SessionID != session.peerSessionID {
+				return errors.New("invalid ACP form request")
+			}
+			invalidForm := func() error {
+				return session.process.write(operationCtx, map[string]any{
+					"jsonrpc": "2.0", "id": incoming.ID,
+					"error": map[string]any{"code": -32602, "message": "Invalid form request"},
+				}, session)
+			}
+			if form.Mode != "form" || strings.TrimSpace(form.Message) == "" || !json.Valid(form.RequestedSchema) {
+				return invalidForm()
+			}
+			formCtx, cancelForm := context.WithCancel(operationCtx)
+			stopCancel := context.AfterFunc(session.process.formContext, cancelForm)
+			answer, err := session.process.formHandler(formCtx, form.FormRequest)
+			stopCancel()
+			cancelForm()
+			if errors.Is(err, ErrACPInvalidForm) {
+				return invalidForm()
+			}
+			if err != nil {
+				return err
+			}
+			if answer.Action != "accept" && answer.Action != "decline" && answer.Action != "cancel" ||
+				answer.Action == "accept" && answer.Content == nil ||
+				answer.Action != "accept" && answer.Content != nil {
+				return errors.New("invalid ACP form response")
+			}
+			result := map[string]any{"action": answer.Action}
+			if answer.Action == "accept" {
+				result["content"] = answer.Content
+			}
+			return session.process.write(operationCtx, map[string]any{
+				"jsonrpc": "2.0", "id": incoming.ID, "result": result,
+			}, session)
+		}
 		var notification struct {
 			Method string `json:"method"`
 			Params struct {
 				SessionID string `json:"sessionId"`
 				Update    struct {
-					SessionUpdate string `json:"sessionUpdate"`
+					SessionUpdate string          `json:"sessionUpdate"`
+					MessageID     json.RawMessage `json:"messageId"`
 					Content       struct {
 						Type string `json:"type"`
 						Text string `json:"text"`
@@ -685,6 +765,16 @@ func (a *ACPAdapter) send(ctx context.Context, session *acpSession, request Turn
 		if output.Len()+len(chunk) > maxACPOutputBytes {
 			return errors.New("ACP output limit exceeded")
 		}
+		var messageID string
+		if json.Unmarshal(notification.Params.Update.MessageID, &messageID) == nil && messageID != "" {
+			if lastMessageID != "" && messageID != lastMessageID {
+				lastMessageStart = output.Len()
+			}
+			lastMessageID = messageID
+		} else {
+			lastMessageID = ""
+			lastMessageStart = 0
+		}
 		output.WriteString(chunk)
 		return nil
 	}
@@ -709,7 +799,7 @@ func (a *ACPAdapter) send(ctx context.Context, session *acpSession, request Turn
 		// Keep the RoleExecution reserved until trackProcess observes process.done.
 		// A replacement Start must not overlap a CLI that is still shutting down.
 		session.process.terminate()
-		return TurnResult{}, &OperationError{Class: FailureAmbiguous, Code: OperationCodeUnknown}
+		return TurnResult{}, errors.Join(&OperationError{Class: FailureAmbiguous, Code: OperationCodeUnknown}, err)
 	}
 	var promptReply struct {
 		StopReason string `json:"stopReason"`
@@ -743,6 +833,7 @@ func (a *ACPAdapter) send(ctx context.Context, session *acpSession, request Turn
 	}
 	if status == "COMPLETED" {
 		result.Output = output.String()
+		result.LastMessageStart = lastMessageStart
 	}
 	a.cacheTurnResult(session, result)
 	return result, nil
@@ -907,7 +998,7 @@ func (a *ACPAdapter) Result(ctx context.Context, request ResultRequest, _ Creden
 	if found && turn.Status == "COMPLETED" && (request.TurnID == "" || turn.TurnID == request.TurnID) {
 		return Result{
 			OperationID: turn.OperationID, SessionID: turn.SessionID, TurnID: turn.TurnID,
-			Content: turn.Output, ResultSHA256: sha256Hex(turn.Output), Final: true,
+			Content: turn.Output, LastMessageStart: turn.LastMessageStart, ResultSHA256: sha256Hex(turn.Output), Final: true,
 			EvidenceSHA256: turn.EvidenceSHA256,
 		}, nil
 	}
@@ -1020,7 +1111,7 @@ func joinACPProcessErrors(current, incoming error) error {
 	return current
 }
 
-func (a *ACPAdapter) startProcess() (*acpProcess, error) {
+func (a *ACPAdapter) startProcess(formHandler func(context.Context, FormRequest) (FormResponse, error)) (*acpProcess, error) {
 	homeDir := a.config.HomeDirectory
 	cleanupHome := func() {}
 	if homeDir == "" {
@@ -1095,6 +1186,10 @@ func (a *ACPAdapter) startProcess() (*acpProcess, error) {
 	command.Env = nil
 	process := newACPProcess(command, stdin)
 	process.allowToolRequests = a.config.AllowToolRequests
+	process.formHandler = formHandler
+	if formHandler != nil {
+		process.formContext, process.cancelForms = context.WithCancel(context.Background())
+	}
 	process.readerStarted.Store(true)
 	go process.read(stdoutRead)
 	go process.wait(stdoutRead, cleanupHome)
@@ -1102,6 +1197,9 @@ func (a *ACPAdapter) startProcess() (*acpProcess, error) {
 }
 
 func (p *acpProcess) wait(stdoutRead io.ReadCloser, cleanupHome func()) {
+	if p.cancelForms != nil {
+		defer p.cancelForms()
+	}
 	if err := p.cmd.Wait(); err != nil {
 		if p.cmd.ProcessState == nil {
 			// A wait error without process state cannot release process ownership.
@@ -1164,6 +1262,12 @@ func (p *acpProcess) read(stdout io.Reader) {
 		}
 		if message.Method != "" {
 			if len(message.ID) != 0 {
+				if message.Method == "elicitation/create" && p.formHandler != nil {
+					if !p.enqueueUpdate(line) {
+						return
+					}
+					continue
+				}
 				response := map[string]any{
 					"jsonrpc": "2.0",
 					"id":      json.RawMessage(message.ID),
@@ -1221,33 +1325,8 @@ func (p *acpProcess) read(stdout io.Reader) {
 				if notification.Update.SessionUpdate != "agent_message_chunk" && !childSession {
 					continue
 				}
-				lineBytes := int64(len(line))
-				if lineBytes > maxACPQueuedUpdateBytes {
-					p.fail(errors.New("ACP update frame exceeds the queued byte budget"))
+				if !p.enqueueUpdate(line) {
 					return
-				}
-				for {
-					p.updateMu.Lock()
-					if p.updateConsumers == 0 {
-						p.updateMu.Unlock()
-						p.fail(errors.New("ACP agent output arrived without an active Turn consumer"))
-						return
-					}
-					if len(p.updates) < cap(p.updates) && p.updateBytes+lineBytes <= maxACPQueuedUpdateBytes {
-						p.updateBytes += lineBytes
-						p.updates <- line
-						p.updateMu.Unlock()
-						break
-					}
-					p.updateMu.Unlock()
-					select {
-					case <-p.updateWake:
-						continue
-					case <-p.stop:
-						return
-					case <-p.failed:
-						return
-					}
 				}
 			}
 			continue
@@ -1267,6 +1346,36 @@ func (p *acpProcess) read(stdout io.Reader) {
 	}
 	if !p.closing.Load() {
 		p.fail(errACPStdoutClosed)
+	}
+}
+
+func (p *acpProcess) enqueueUpdate(line []byte) bool {
+	lineBytes := int64(len(line))
+	if lineBytes > maxACPQueuedUpdateBytes {
+		p.fail(errors.New("ACP update frame exceeds the queued byte budget"))
+		return false
+	}
+	for {
+		p.updateMu.Lock()
+		if p.updateConsumers == 0 {
+			p.updateMu.Unlock()
+			p.fail(errors.New("ACP agent output arrived without an active Turn consumer"))
+			return false
+		}
+		if len(p.updates) < cap(p.updates) && p.updateBytes+lineBytes <= maxACPQueuedUpdateBytes {
+			p.updateBytes += lineBytes
+			p.updates <- line
+			p.updateMu.Unlock()
+			return true
+		}
+		p.updateMu.Unlock()
+		select {
+		case <-p.updateWake:
+		case <-p.stop:
+			return false
+		case <-p.failed:
+			return false
+		}
 	}
 }
 
@@ -1343,6 +1452,9 @@ func (p *acpProcess) failure() error {
 
 func (p *acpProcess) terminate() {
 	p.stopOnce.Do(func() {
+		if p.cancelForms != nil {
+			p.cancelForms()
+		}
 		p.closing.Store(true)
 		close(p.stop)
 		if p.stdin != nil {
@@ -1634,10 +1746,14 @@ func (p *acpProcess) close(ctx context.Context) error {
 		return ErrProviderInvalidRequest
 	}
 	p.closing.Store(true)
+	if p.cancelForms != nil {
+		p.cancelForms()
+	}
 	if p.stdin != nil {
 		_ = p.stdin.Close()
 	}
-	timer := time.NewTimer(2 * time.Second)
+	// Allow Copilot's 10-second shutdown deadline and a short transport grace.
+	timer := time.NewTimer(13 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-p.done:

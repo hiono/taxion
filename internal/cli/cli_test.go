@@ -32,6 +32,7 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc/oidctest"
 	"github.com/hiono/taxion/internal/auth"
 	"github.com/hiono/taxion/internal/domain"
+	"github.com/hiono/taxion/internal/provider"
 	"github.com/hiono/taxion/internal/store"
 	"golang.org/x/oauth2"
 )
@@ -1317,7 +1318,7 @@ func fakeCopilot(t *testing.T) string {
 	script := fmt.Sprintf(`#!/bin/sh
 case "$*" in
   "--acp --stdio") text_only=0 ;;
-  "--acp --stdio --available-tools=__taxion_no_tools__ --disable-builtin-mcps --no-custom-instructions") text_only=1 ;;
+  "--acp --stdio --available-tools=__taxion_no_tools__ --disable-builtin-mcps --no-custom-instructions"|"--acp --stdio --available-tools=ask_user --disable-builtin-mcps --no-custom-instructions") text_only=1 ;;
   *) exit 1 ;;
 esac
 TAXION_TEST_CLI_HELPER=1 TAXION_TEST_COPILOT=1 TAXION_TEST_TEXT_ONLY="$text_only" TAXION_TEST_REVIEW_SESSION_FILE=%s exec %s -test.run=^TestDevProviderACPHelper$
@@ -1685,7 +1686,7 @@ func TestRunQuestionsReturnToTheSameSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := input.WriteString("human initial\nhuman nested\n"); err != nil {
+	if _, err := input.WriteString("human initial\nyes\nhuman nested\nyes\nhuman reviewer\nyes\n"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := input.Seek(0, io.SeekStart); err != nil {
@@ -1698,7 +1699,7 @@ func TestRunQuestionsReturnToTheSameSessions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "jobs.sqlite")
 	var stdout, stderr bytes.Buffer
 	code := Run(context.Background(), []string{"run", "--working-directory", work, "--store", path,
-		"--request", "Original task: adaptive test", "--allow-coder-tools"}, &stdout, &stderr, VersionInfo{})
+		"--request", "Original task: adaptive test with notice", "--allow-coder-tools"}, &stdout, &stderr, VersionInfo{})
 	if code != 0 {
 		t.Fatalf("exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
 	}
@@ -1720,11 +1721,13 @@ func TestRunQuestionsReturnToTheSameSessions(t *testing.T) {
 		messages = append(messages, message.Body)
 	}
 	for _, want := range []string{
-		"Planner question:\ninitial human question", "Planner question answer:\nhuman initial",
+		"Planner question:\nInfo: Disabled tools: bashInfo: Unknown tool name in the tool allowlist: \"__taxion_no_tools__\"Checking requirements.QUESTION: initial human question",
+		"Planner question answer:\nhuman initial",
 		"Coder question:\nfirst coder question", "Planner question:\nnested human question",
 		"Planner question answer:\nhuman nested", "Coder question answer:\nplanner answer one",
 		"Coder question:\nsecond coder question", "Coder question answer:\nplanner answer two",
 		"Reviewer question:\nreview question", "Coder question:\nnested coder question",
+		"Planner question:\nreviewer-time human question", "Planner question answer:\nhuman reviewer",
 		"Coder question answer:\nplanner nested answer", "Reviewer question answer:\ncoder answer",
 		"Coder question:\nrevision question", "Reviewer question:\nreviewer nested question",
 		"Coder question:\nrevision nested coder question", "Coder question answer:\nrevision nested answer",
@@ -1736,6 +1739,37 @@ func TestRunQuestionsReturnToTheSameSessions(t *testing.T) {
 		if !slices.Contains(messages, want) {
 			t.Errorf("missing saved message %q in %#v", want, messages)
 		}
+	}
+}
+
+func TestRunPlannerNativeForm(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("taxion run currently supports Linux only")
+	}
+	helper := fakeCopilot(t)
+	t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	input, err := os.CreateTemp(t.TempDir(), "answers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := input.WriteString("chosen\nyes\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := input.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	oldInput := os.Stdin
+	os.Stdin = input
+	t.Cleanup(func() { os.Stdin = oldInput; _ = input.Close() })
+	path := filepath.Join(t.TempDir(), "jobs.sqlite")
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{"run", "--working-directory", testGitWorkspace(t), "--store", path,
+		"--request", "Original task: test review cycle native form test", "--allow-coder-tools"}, &stdout, &stderr, VersionInfo{})
+	if code != 0 || !strings.Contains(stdout.String(), "Planner form question:\nWhich option?") ||
+		!strings.Contains(stdout.String(), `"content":{"answer":"chosen"}`) ||
+		!strings.Contains(stdout.String(), "Reviewer re-review:") {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }
 
@@ -1776,6 +1810,21 @@ func TestRunStopsWhenHumanAnswerIsUnavailable(t *testing.T) {
 	}
 }
 
+func TestQuestionsRequireAConfirmedMessageStart(t *testing.T) {
+	for _, response := range []localResponse{
+		{text: "Example:\nQUESTION: quoted text"},
+		{text: "noticeExample:\nQUESTION: quoted text", lastMessageStart: len("notice")},
+		{text: "noticeQUESTION: not a confirmed boundary", lastMessageStart: 1000},
+	} {
+		got, err := continueLocalQuestions(context.Background(), nil, provider.StartRequest{}, "", "", "", response,
+			func(string) (string, error) { t.Fatal("unexpected question"); return "", nil },
+			func(string, string) error { t.Fatal("unexpected record"); return nil }, func() string { return "" })
+		if err != nil || got != response {
+			t.Fatalf("got %#v, %v; want %#v", got, err, response)
+		}
+	}
+}
+
 func TestRunStopsWhenReviewQuestionChangesWorkspace(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("taxion run currently supports Linux only")
@@ -1791,7 +1840,7 @@ func TestRunStopsWhenReviewQuestionChangesWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := input.WriteString("human initial\nhuman nested\n"); err != nil {
+	if _, err := input.WriteString("human initial\nyes\nhuman nested\nyes\n"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := input.Seek(0, io.SeekStart); err != nil {
@@ -2472,6 +2521,8 @@ func TestDevProviderACPHelper(t *testing.T) {
 	prompted := make(map[string]bool)
 	adaptiveRoles := make(map[string]string)
 	adaptiveTest := false
+	adaptiveNestedHuman := false
+	formSupported := false
 	checkReviewConsultation := func(prompt string) bool {
 		if _, err := os.Stat("require-review-consult"); err != nil {
 			return true
@@ -2483,9 +2534,14 @@ func TestDevProviderACPHelper(t *testing.T) {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
 			Params struct {
-				SessionID string `json:"sessionId"`
-				Cwd       string `json:"cwd"`
-				Prompt    []struct {
+				SessionID          string `json:"sessionId"`
+				Cwd                string `json:"cwd"`
+				ClientCapabilities struct {
+					Elicitation struct {
+						Form json.RawMessage `json:"form"`
+					} `json:"elicitation"`
+				} `json:"clientCapabilities"`
+				Prompt []struct {
 					Text string `json:"text"`
 				} `json:"prompt"`
 			} `json:"params"`
@@ -2495,6 +2551,7 @@ func TestDevProviderACPHelper(t *testing.T) {
 		}
 		switch request.Method {
 		case "initialize":
+			formSupported = string(request.Params.ClientCapabilities.Elicitation.Form) == "{}"
 			_ = writer.Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID,
 				"result": map[string]any{"protocolVersion": 1}})
 		case "session/new":
@@ -2525,6 +2582,26 @@ func TestDevProviderACPHelper(t *testing.T) {
 				prompt := request.Params.Prompt[0].Text
 				productCycle = productCycle || strings.Contains(prompt, "product text-only review")
 				adaptiveTest = adaptiveTest || strings.Contains(prompt, "Original task: adaptive test")
+				adaptiveNestedHuman = adaptiveNestedHuman || strings.Contains(prompt, "adaptive test with notice")
+				if strings.Contains(prompt, "native form test") &&
+					(strings.Contains(prompt, "Act as the coder.") || strings.Contains(prompt, "Act as the reviewer.") ||
+						strings.Contains(prompt, "Act as an independent reviewer in a fresh session.")) &&
+					!strings.Contains(prompt, "Planner form answer:\n{\"action\":\"accept\",\"content\":{\"answer\":\"chosen\"}}") {
+					os.Exit(1)
+				}
+				if adaptiveTest && (strings.Contains(prompt, "Act as the reviewer.") ||
+					strings.Contains(prompt, "Act as an independent reviewer in a fresh session.")) &&
+					!strings.Contains(prompt, "Planner question answer:\nhuman nested") {
+					os.Exit(1)
+				}
+				if adaptiveNestedHuman && strings.Contains(prompt, "The planner answered your question:\nplanner answer one") &&
+					!strings.Contains(prompt, "Planner question answer:\nhuman nested") {
+					os.Exit(1)
+				}
+				if adaptiveNestedHuman && strings.Contains(prompt, "The coder answered your question:\ncoder answer") &&
+					!strings.Contains(prompt, "Planner question answer:\nhuman reviewer") {
+					os.Exit(1)
+				}
 				if adaptiveTest {
 					if strings.Contains(prompt, "Answer the reviewer's question about your work") {
 						if _, err := os.Stat("mutate-on-review-question"); err == nil {
@@ -2537,6 +2614,10 @@ func TestDevProviderACPHelper(t *testing.T) {
 					response, ok = adaptiveTestResponse(prompt, sessionID, adaptiveRoles)
 					if !ok {
 						os.Exit(1)
+					}
+					if adaptiveNestedHuman && response == "planner nested answer" &&
+						strings.Contains(prompt, "Answer the coder's question about the request and your plan:") {
+						response = "QUESTION: reviewer-time human question"
 					}
 				} else if strings.Contains(prompt, "simulate provider failure") {
 					os.Exit(1)
@@ -2553,6 +2634,29 @@ func TestDevProviderACPHelper(t *testing.T) {
 					}
 					workflowRole = "planner"
 					response = "plan"
+					if strings.Contains(prompt, "native form test") {
+						if !formSupported || !strings.Contains(prompt, "use ask_user") {
+							os.Exit(1)
+						}
+						_ = writer.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update",
+							"params": map[string]any{"sessionId": sessionID, "update": map[string]any{
+								"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "Info: startup"},
+							}}})
+						_ = writer.Encode(map[string]any{"jsonrpc": "2.0", "id": 79, "method": "elicitation/create", "params": map[string]any{
+							"mode": "form", "sessionId": sessionID, "message": "Which option?",
+							"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{"answer": map[string]string{"type": "string"}}},
+						}})
+						if !scanner.Scan() {
+							os.Exit(1)
+						}
+						var reply struct {
+							Result provider.FormResponse `json:"result"`
+						}
+						if json.Unmarshal(scanner.Bytes(), &reply) != nil || reply.Result.Action != "accept" || reply.Result.Content["answer"] != "chosen" {
+							os.Exit(1)
+						}
+						response = "plan"
+					}
 					if _, err := os.Stat("swap-workspace-before-coder"); err == nil {
 						dir, err := os.Getwd()
 						if err != nil || os.Rename(dir, dir+"-original") != nil || os.Mkdir(dir, 0700) != nil {
@@ -2560,7 +2664,7 @@ func TestDevProviderACPHelper(t *testing.T) {
 						}
 					}
 				} else if strings.Contains(prompt, "Act as the coder.") {
-					if !strings.Contains(prompt, "Original task") || !strings.Contains(prompt, "Planner plan:\nplan") {
+					if !strings.Contains(prompt, "Original task") || !strings.Contains(strings.ReplaceAll(prompt, "Info: startup", ""), "Planner plan:\nplan") {
 						os.Exit(1)
 					}
 					if !strings.Contains(prompt, "Before working, write one question") &&
@@ -2595,7 +2699,7 @@ func TestDevProviderACPHelper(t *testing.T) {
 					if !checkReviewConsultation(prompt) {
 						os.Exit(1)
 					}
-					if !strings.Contains(prompt, "Planner plan:\nplan") || !strings.Contains(prompt, "Coder work:\ndraft") {
+					if !strings.Contains(strings.ReplaceAll(prompt, "Info: startup", ""), "Planner plan:\nplan") || !strings.Contains(prompt, "Coder work:\ndraft") {
 						os.Exit(1)
 					}
 					if !strings.Contains(prompt, "source references and relevant excerpts you actually inspected") ||
@@ -2677,7 +2781,7 @@ func TestDevProviderACPHelper(t *testing.T) {
 						"Original task", "Planner plan:\nplan", "Original Coder work:\ndraft",
 						"Previous Reviewer feedback:\n", "Coder revision and finding decisions:\nrevision",
 					} {
-						if !strings.Contains(prompt, evidence) {
+						if !strings.Contains(strings.ReplaceAll(prompt, "Info: startup", ""), evidence) {
 							os.Exit(1)
 						}
 					}
@@ -2797,10 +2901,28 @@ func TestDevProviderACPHelper(t *testing.T) {
 					os.Exit(1)
 				}
 			}
-			_ = writer.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update",
-				"params": map[string]any{"sessionId": sessionID, "update": map[string]any{
-					"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": response},
-				}}})
+			if response == "adaptive notice question" {
+				for _, chunk := range []struct{ id, text string }{
+					{"", `Info: Disabled tools: bashInfo: Unknown tool name in the tool allowlist: "__taxion_no_tools__"`},
+					{"intro", "Checking requirements."},
+					{"question", "QUES"},
+					{"question", "TION: initial human question"},
+				} {
+					update := map[string]any{
+						"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": chunk.text},
+					}
+					if chunk.id != "" {
+						update["messageId"] = chunk.id
+					}
+					_ = writer.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update",
+						"params": map[string]any{"sessionId": sessionID, "update": update}})
+				}
+			} else {
+				_ = writer.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update",
+					"params": map[string]any{"sessionId": sessionID, "update": map[string]any{
+						"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": response},
+					}}})
+			}
 			_ = writer.Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID,
 				"result": map[string]any{"stopReason": "end_turn"}})
 		}
@@ -2809,7 +2931,7 @@ func TestDevProviderACPHelper(t *testing.T) {
 		_ = os.WriteFile("close-reached", nil, 0600)
 	}
 	if _, err := os.Stat("close-fail"); err == nil {
-		time.Sleep(3 * time.Second)
+		time.Sleep(15 * time.Second)
 	}
 	if _, err := os.Stat("close-exit-fail"); err == nil {
 		os.Exit(1)
@@ -2824,6 +2946,9 @@ func adaptiveTestResponse(prompt, session string, roles map[string]string) (stri
 	switch {
 	case strings.Contains(prompt, "Act as the planner."):
 		roles[session] = "planner"
+		if strings.Contains(prompt, "adaptive test with notice") {
+			return "adaptive notice question", true
+		}
 		return "QUESTION: initial human question", true
 	case strings.Contains(prompt, "Act as the coder."):
 		roles[session] = "coder"
@@ -2873,6 +2998,8 @@ func adaptiveTestResponse(prompt, session string, roles map[string]string) (stri
 			return "plan", true
 		case roles[session] == "planner" && strings.Contains(prompt, "human nested"):
 			return "planner answer one", true
+		case roles[session] == "planner" && strings.Contains(prompt, "human reviewer"):
+			return "planner nested answer", true
 		case roles[session] == "coder" && strings.Contains(prompt, "planner answer one"):
 			return "QUESTION: second coder question", true
 		case roles[session] == "coder" && strings.Contains(prompt, "planner answer two"):

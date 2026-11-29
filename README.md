@@ -28,7 +28,7 @@ Taxion は、最初から完全な要求仕様や実装手順を利用者へ要�
 ## 現在利用できる機能
 
 - `taxion provider login`：Copilot CLIをTaxion専用のローカルプロファイルへログインします。
-- `taxion run --request "..." --allow-coder-tools --working-directory <path>`：Linux上でPlanner、Coder、Reviewerを順に実行し、レビュー後にCoderへ修正を依頼して再レビューします。Copilot CLI、Git、`diff`が必要です。PlannerとReviewerには文章と差分を渡し、ツールを使わない設定で起動します。Coderのホスト実行は明示指定が必要です。ProviderとCoderはOS隔離されず、Coderは指定ディレクトリ外やネットワークにもアクセスできます。
+- `taxion run --request "..." --allow-coder-tools --working-directory <path>`：Linux上でPlanner、Coder、Reviewerを順に実行し、レビュー後にCoderへ修正を依頼して再レビューします。Copilot CLI、Git、`diff`が必要です。PlannerとReviewerは編集用ツールを使用せず、Plannerは必要時に利用者へフォームで質問します。Coderのホスト実行は明示指定が必要です。ProviderとCoderはOS隔離されず、Coderは指定ディレクトリ外やネットワークにもアクセスできます。
 - ローカル実行はOIDC認証や操作ごとの許可を要求せず、会話をローカルJobに保存します。Trusted Jobの承認・完了、自動復旧、対象の固定、実行中の排他を提供するものではありません。失敗時の変更と保存済みの会話は残り、終了後の子プロセス停止は保証されません。
 - `taxion auth login`：OIDC Authorization Code Flow with PKCEでHUMAN Principalを検証します。ログインSessionやtokenは保存しません。
 - `taxion job create --request "..."`：OIDC認証後、原文依頼とIntakeProvenanceを同一Job transactionで保存したDRAFT Jobを作成します。
