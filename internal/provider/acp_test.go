@@ -109,7 +109,7 @@ func TestACPHelperProcess(t *testing.T) {
 				},
 			})
 			if !scanner.Scan() {
-				return
+				os.Exit(0)
 			}
 			var permissionReply struct {
 				Result struct {
@@ -148,15 +148,17 @@ func TestACPHelperProcess(t *testing.T) {
 						_ = file.Close()
 					}
 				}
-				write(map[string]any{
-					"jsonrpc": "2.0", "method": "session/update",
-					"params": map[string]any{"sessionId": "fake-session", "update": map[string]any{
-						"sessionUpdate": "agent_message_chunk",
-						"content":       map[string]string{"type": "text", "text": "partial"},
-					}},
-				})
+				if acpHelperSetting("quiet-block") != "1" {
+					write(map[string]any{
+						"jsonrpc": "2.0", "method": "session/update",
+						"params": map[string]any{"sessionId": "fake-session", "update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]string{"type": "text", "text": "partial"},
+						}},
+					})
+				}
 				if !scanner.Scan() {
-					return
+					os.Exit(0)
 				}
 				var cancellation struct {
 					Method string `json:"method"`
@@ -234,6 +236,28 @@ func TestACPHelperProcess(t *testing.T) {
 		os.Exit(1)
 	}
 	os.Exit(0)
+}
+
+func TestACPHelperEOFDoesNotWriteTestRunnerOutput(t *testing.T) {
+	t.Setenv("COPILOT_GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	prompt := `{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"prompt":[{"text":"blocked"}]}}` + "\n"
+	reply := `{"jsonrpc":"2.0","id":77,"result":{"outcome":{"outcome":"cancelled"}}}` + "\n"
+	for _, input := range []string{prompt, prompt + reply} {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestACPHelperProcess$")
+		cmd.Env = append(os.Environ(), "TAXION_ACP_HELPER=1;block=blocked")
+		cmd.Stdin = strings.NewReader(input)
+		output, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("helper exit: %v", err)
+		}
+		for _, line := range bytes.Split(bytes.TrimSpace(output), []byte("\n")) {
+			if !json.Valid(line) {
+				t.Fatalf("helper wrote non-JSON output on EOF: %q", line)
+			}
+		}
+	}
 }
 
 func TestACPCloseConfirmsTerminatedProcess(t *testing.T) {
@@ -883,6 +907,36 @@ func TestACPProcessWriteHonorsContextDeadline(t *testing.T) {
 	}
 }
 
+type acpFailingWriter struct{ err error }
+
+func (w acpFailingWriter) Write([]byte) (int, error) { return 0, w.err }
+func (acpFailingWriter) Close() error                { return nil }
+
+func TestACPProcessWriteDuringClose(t *testing.T) {
+	broken := errors.New("broken pipe")
+	for _, test := range []struct {
+		name        string
+		closing     bool
+		writeErr    error
+		wantFailure bool
+	}{
+		{"closed during shutdown", true, os.ErrClosed, false},
+		{"closed unexpectedly", false, os.ErrClosed, true},
+		{"other error during shutdown", true, broken, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			process := newACPProcess(nil, acpFailingWriter{err: test.writeErr})
+			process.closing.Store(test.closing)
+			if err := process.write(context.Background(), map[string]string{"method": "session/cancel"}); !errors.Is(err, test.writeErr) {
+				t.Fatalf("write error = %v, want %v", err, test.writeErr)
+			}
+			if failed := process.failure() != nil; failed != test.wantFailure {
+				t.Fatalf("transport failed = %v, want %v", failed, test.wantFailure)
+			}
+		})
+	}
+}
+
 func TestACPProcessCloseHonorsContextDeadline(t *testing.T) {
 	reader, writer := io.Pipe()
 	defer reader.Close()
@@ -1144,7 +1198,8 @@ func TestACPAdapterKeepsRoleReservedUntilProcessExit(t *testing.T) {
 }
 
 func TestACPAdapterCloseDuringStartDoesNotPublishOperationCache(t *testing.T) {
-	t.Setenv("TAXION_ACP_HELPER", "1;block=block")
+	signalPath := filepath.Join(t.TempDir(), "signal")
+	t.Setenv("TAXION_ACP_HELPER", "1;block=block;quiet-block=1;signal="+signalPath)
 	adapter := newACPTestAdapter(t)
 	startResult := make(chan error, 1)
 	go func() {
@@ -1153,14 +1208,12 @@ func TestACPAdapterCloseDuringStartDoesNotPublishOperationCache(t *testing.T) {
 	}()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		adapter.mu.Lock()
-		registered := len(adapter.byID) > 0
-		adapter.mu.Unlock()
-		if registered {
+		data, err := os.ReadFile(signalPath)
+		if err == nil && strings.Contains(string(data), "prompt\n") {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("Start did not register its session before prompt")
+			t.Fatal("Start did not reach the blocked initial prompt")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -1538,7 +1591,7 @@ func TestACPAdapterKeepsOperationIDReservedUntilInitialPromptCompletes(t *testin
 	if err := signalFile.Close(); err != nil {
 		t.Fatalf("Close signal file: %v", err)
 	}
-	t.Setenv("TAXION_ACP_HELPER", "1;block=blocked-start;signal="+signalPath)
+	t.Setenv("TAXION_ACP_HELPER", "1;block=blocked-start;quiet-block=1;signal="+signalPath)
 	adapter, err := NewACPAdapter(ACPConfig{
 		Command: os.Args[0], Args: []string{"-test.run=TestACPHelperProcess"},
 		WorkingDirectory: t.TempDir(), Identity: testIdentity(),

@@ -1611,7 +1611,9 @@ func (p *acpProcess) write(ctx context.Context, message any, session ...*acpSess
 	select {
 	case writeErr := <-written:
 		if writeErr != nil {
-			p.fail(errors.New("ACP stdin write failed"))
+			if !p.closing.Load() || !errors.Is(writeErr, os.ErrClosed) {
+				p.fail(errors.New("ACP stdin write failed"))
+			}
 			return writeErr
 		}
 		return nil
