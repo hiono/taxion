@@ -116,6 +116,28 @@ func TestWorkspaceDiffExcludesPreexistingUntrackedFiles(t *testing.T) {
 	}
 }
 
+func TestWorkspaceDiffDoesNotReadReplacementRoot(t *testing.T) {
+	dir := testGitWorkspace(t)
+	baseline, err := testCaptureWorkspaceBaseline(t, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := testGitWorkspace(t)
+	if err := os.WriteFile(filepath.Join(replacement, "tracked.txt"), []byte("replacement secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir, dir+"-original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, dir); err != nil {
+		t.Fatal(err)
+	}
+	diff, err := baseline.diff(context.Background())
+	if err == nil && strings.Contains(diff, "replacement secret") {
+		t.Fatal("workspace diff included a replacement workspace")
+	}
+}
+
 func TestWorkspaceDiffUsesWorkingSubdirectory(t *testing.T) {
 	dir := testGitWorkspace(t)
 	subdir := filepath.Join(dir, "subdir")

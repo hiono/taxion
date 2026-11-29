@@ -27,6 +27,7 @@ type workspaceFile struct {
 
 type workspaceBaseline struct {
 	directory string
+	root      *os.File
 	files     map[string]workspaceFile
 	ignored   map[string]bool
 	index     map[string]indexEntry
@@ -38,24 +39,44 @@ type indexEntry struct {
 	oid  string
 }
 
-func workspacePaths(ctx context.Context, directory string) (map[string]bool, map[string]bool, map[string]indexEntry, error) {
-	tracked, err := workspaceGit(ctx, directory, false, "ls-files", "--cached", "--stage", "-z", "--", ".")
-	if err != nil {
-		return nil, nil, nil, err
+func workspaceRootDirectory(root *os.File) string {
+	return fmt.Sprintf("/proc/self/fd/%d", root.Fd())
+}
+
+func workspaceIndex(ctx context.Context, directory string, selected []string) (map[string]indexEntry, error) {
+	args := []string{"--literal-pathspecs", "ls-files", "--cached", "--stage", "-z", "--"}
+	if selected == nil {
+		args = append(args, ".")
+	} else {
+		args = append(args, selected...)
 	}
-	paths := make(map[string]bool)
+	tracked, err := workspaceGit(ctx, directory, false, args...)
+	if err != nil {
+		return nil, err
+	}
 	index := make(map[string]indexEntry)
 	for _, entry := range splitGitPaths(tracked) {
 		meta, path, ok := strings.Cut(entry, "\t")
 		if !ok {
-			return nil, nil, nil, errors.New("invalid Git index entry")
+			return nil, errors.New("invalid Git index entry")
 		}
 		fields := strings.Fields(meta)
 		if len(fields) != 3 || fields[2] != "0" {
-			return nil, nil, nil, errors.New("unmerged or invalid Git index entry")
+			return nil, errors.New("unmerged or invalid Git index entry")
 		}
 		index[path] = indexEntry{mode: fields[0], oid: fields[1]}
-		paths[path] = fields[0] == "160000"
+	}
+	return index, nil
+}
+
+func workspacePaths(ctx context.Context, directory string) (map[string]bool, map[string]bool, map[string]indexEntry, error) {
+	index, err := workspaceIndex(ctx, directory, nil)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	paths := make(map[string]bool)
+	for path, entry := range index {
+		paths[path] = entry.mode == "160000"
 	}
 	others, err := workspaceGit(ctx, directory, false, "ls-files", "--others", "--exclude-standard", "-z", "--", ".")
 	if err != nil {
@@ -88,26 +109,33 @@ func captureWorkspaceBaseline(ctx context.Context, directory string) (*workspace
 	if strings.TrimSpace(inside) != "true" {
 		return nil, nil
 	}
+	root, err := openWorkspaceRoot(directory)
+	if err != nil {
+		return nil, err
+	}
+	directory = workspaceRootDirectory(root)
 	paths, ignored, index, err := workspacePaths(ctx, directory)
 	if err != nil {
+		root.Close()
 		return nil, fmt.Errorf("list workspace files: %w", err)
 	}
 	snapshot, err := os.MkdirTemp("", "taxion-workspace-")
 	if err != nil {
+		root.Close()
 		return nil, err
 	}
 	files, err := snapshotWorkspace(ctx, directory, paths, snapshot)
 	if err != nil {
-		return nil, errors.Join(err, os.RemoveAll(snapshot))
+		return nil, errors.Join(err, os.RemoveAll(snapshot), root.Close())
 	}
-	return &workspaceBaseline{directory: directory, files: files, ignored: ignored, index: index, snapshot: snapshot}, nil
+	return &workspaceBaseline{directory: directory, root: root, files: files, ignored: ignored, index: index, snapshot: snapshot}, nil
 }
 
 func (b *workspaceBaseline) close() error {
 	if b == nil {
 		return nil
 	}
-	return os.RemoveAll(b.snapshot)
+	return errors.Join(os.RemoveAll(b.snapshot), b.root.Close())
 }
 
 func snapshotWorkspace(ctx context.Context, directory string, paths map[string]bool, snapshot string) (map[string]workspaceFile, error) {

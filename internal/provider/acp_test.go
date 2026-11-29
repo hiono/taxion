@@ -53,6 +53,15 @@ func TestACPHelperProcess(t *testing.T) {
 		if json.Unmarshal(scanner.Bytes(), &request) != nil {
 			continue
 		}
+		if request.Method == "initialize" {
+			if signalPath := acpHelperSetting("signal"); signalPath != "" {
+				file, openErr := os.OpenFile(signalPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+				if openErr == nil {
+					_, _ = io.WriteString(file, "initialize\n")
+					_ = file.Close()
+				}
+			}
+		}
 		if acpHelperSetting("error-method") == request.Method && len(request.ID) > 0 {
 			write(map[string]any{"jsonrpc": "2.0", "id": request.ID, "error": map[string]any{"code": -32000, "message": "synthetic error"}})
 			continue
@@ -65,13 +74,6 @@ func TestACPHelperProcess(t *testing.T) {
 						"params": map[string]any{"update": map[string]string{"sessionUpdate": "agent_message_chunk"}}})
 				}
 				os.Exit(0)
-			}
-			if signalPath := acpHelperSetting("signal"); signalPath != "" {
-				file, openErr := os.OpenFile(signalPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-				if openErr == nil {
-					_, _ = io.WriteString(file, "initialize\n")
-					_ = file.Close()
-				}
 			}
 			if delay := acpHelperSetting("delay-initialize"); delay != "" {
 				milliseconds, _ := strconv.Atoi(delay)
@@ -298,6 +300,7 @@ func TestACPAdapterReportsUnsuccessfulProcessExit(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Setenv("TAXION_ACP_HELPER", test.settings)
 			adapter := newACPTestAdapter(t)
+			t.Cleanup(func() { _ = adapter.Close() })
 			start, err := adapter.Start(context.Background(), newACPTestStartRequest("start", "role_exit_failure"), nil)
 			if err != nil {
 				t.Fatalf("Start: %v", err)
@@ -313,11 +316,18 @@ func TestACPAdapterReportsUnsuccessfulProcessExit(t *testing.T) {
 					t.Fatal("completed response was not retained")
 				}
 				prompt := "exit"
-				_, _ = adapter.Send(context.Background(), TurnRequest{
+				turn, err := adapter.Send(context.Background(), TurnRequest{
 					OperationID: "operation_exit", TurnID: "turn_exit", SessionID: start.SessionID,
 					Prompt: prompt, PromptSHA256: sha256Hex(prompt), Deadline: time.Now().Add(8 * time.Second),
 				}, nil)
-				<-session.process.done
+				if err != nil || turn.Status != "COMPLETED" {
+					t.Fatalf("Send = %#v, %v; want completed turn", turn, err)
+				}
+				select {
+				case <-session.process.done:
+				case <-time.After(4 * time.Second):
+					t.Fatal("peer did not exit")
+				}
 			}
 			for i := 0; i < 2; i++ {
 				if err := adapter.Close(); !errors.Is(err, errACPProcessFailed) {
@@ -325,6 +335,37 @@ func TestACPAdapterReportsUnsuccessfulProcessExit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestACPWaitWithoutProcessStateIsUnconfirmed(t *testing.T) {
+	command := exec.Command(os.Args[0], "-test.run=^TestACPHelperProcess$")
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := command.Process.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	process := newACPProcess(command, nil)
+	adapter := &ACPAdapter{}
+	if err := adapter.trackProcess(process); err != nil {
+		t.Fatal(err)
+	}
+	cleaned := false
+	process.wait(io.NopCloser(strings.NewReader("")), func() { cleaned = true })
+	if command.ProcessState != nil || cleaned {
+		t.Fatalf("unconfirmed process state=%v cleaned=%t", command.ProcessState, cleaned)
+	}
+	select {
+	case <-process.done:
+		t.Fatal("unconfirmed process was marked done")
+	default:
+	}
+	if err := adapter.Close(); err == nil || !strings.Contains(err.Error(), "exit unconfirmed") {
+		t.Fatalf("Close=%v; want unconfirmed exit", err)
+	}
+	if err := adapter.Close(); err == nil || !strings.Contains(err.Error(), "exit unconfirmed") {
+		t.Fatalf("repeated Close=%v; want unconfirmed exit", err)
 	}
 }
 
@@ -342,14 +383,26 @@ func TestACPStartFailureCannotBeReplayed(t *testing.T) {
 				operationErr.Code != OperationCodeUnknown {
 				t.Fatalf("Start error = %v; want ambiguous UNKNOWN", err)
 			}
+			deadline := time.After(4 * time.Second)
+			for {
+				adapter.mu.Lock()
+				_, pending := adapter.startingOp[request.OperationID]
+				adapter.mu.Unlock()
+				if !pending {
+					break
+				}
+				select {
+				case <-deadline:
+					t.Fatal("failed Start reservation did not drain")
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
 			if _, err := adapter.Start(context.Background(), request, nil); err == nil {
 				t.Fatalf("unconfirmed Start was replayed: %v", err)
 			}
-			if method != "initialize" {
-				data, err := os.ReadFile(signal)
-				if err != nil || string(data) != "initialize\n" {
-					t.Fatalf("unconfirmed Start launched another peer: %q, %v", data, err)
-				}
+			data, err := os.ReadFile(signal)
+			if err != nil || string(data) != "initialize\n" {
+				t.Fatalf("unconfirmed Start launched another peer: %q, %v", data, err)
 			}
 		})
 	}

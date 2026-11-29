@@ -1113,35 +1113,43 @@ func (a *ACPAdapter) startProcess() (*acpProcess, error) {
 	process.allowToolRequests = a.config.AllowToolRequests
 	process.readerStarted.Store(true)
 	go process.read(stdoutRead)
-	go func() {
-		if err := command.Wait(); err != nil {
-			process.exitErr = errACPProcessFailed
-			if command.ProcessState.ExitCode() == -1 {
-				process.exitErr = errACPProcessTerminated
-			}
-		}
-		// Preserve buffered protocol replies, but do not let a descendant that
-		// inherited stdout retain the process lifecycle or isolated HOME forever.
-		timer := time.NewTimer(250 * time.Millisecond)
-		defer timer.Stop()
-		select {
-		case <-process.readerDone:
-		case <-timer.C:
-			select {
-			case <-process.readerDone:
-			default:
-				process.exitErr = errors.Join(process.exitErr, errACPOutputUnconfirmed)
-				// Closing stdout alone cannot wake a reader waiting for queue space.
-				process.terminate()
-				_ = stdoutRead.Close()
-				<-process.readerDone
-			}
-		}
-		_ = stdoutRead.Close()
-		cleanupHome()
-		close(process.done)
-	}()
+	go process.wait(stdoutRead, cleanupHome)
 	return process, nil
+}
+
+func (p *acpProcess) wait(stdoutRead io.ReadCloser, cleanupHome func()) {
+	if err := p.cmd.Wait(); err != nil {
+		if p.cmd.ProcessState == nil {
+			// A wait error without process state cannot release process ownership.
+			p.fail(errors.New("ACP process exit unconfirmed"))
+			_ = stdoutRead.Close()
+			return
+		}
+		p.exitErr = errACPProcessFailed
+		if p.cmd.ProcessState.ExitCode() == -1 {
+			p.exitErr = errACPProcessTerminated
+		}
+	}
+	// Preserve buffered protocol replies, but do not let a descendant that
+	// inherited stdout retain the process lifecycle or isolated HOME forever.
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-p.readerDone:
+	case <-timer.C:
+		select {
+		case <-p.readerDone:
+		default:
+			p.exitErr = errors.Join(p.exitErr, errACPOutputUnconfirmed)
+			// Closing stdout alone cannot wake a reader waiting for queue space.
+			p.terminate()
+			_ = stdoutRead.Close()
+			<-p.readerDone
+		}
+	}
+	_ = stdoutRead.Close()
+	cleanupHome()
+	close(p.done)
 }
 
 func newACPProcess(command *exec.Cmd, stdin io.WriteCloser) *acpProcess {

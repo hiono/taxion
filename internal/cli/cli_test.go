@@ -1074,6 +1074,57 @@ func TestRunStopsBeforeProviderWhenJobIDCannotBeWritten(t *testing.T) {
 	}
 }
 
+func TestRunSetupFailureDoesNotClaimJob(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("taxion run currently supports Linux only")
+	}
+	helper := fakeCopilot(t)
+	marker := filepath.Join(t.TempDir(), "provider-started")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\n: > '"+marker+"'\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	path, work := filepath.Join(t.TempDir(), "jobs.sqlite"), t.TempDir()
+	temp := t.TempDir()
+	missingTemp := filepath.Join(temp, "missing")
+	t.Setenv("TMPDIR", missingTemp)
+	var stdout, stderr bytes.Buffer
+	if code := Run(context.Background(), []string{"run", "--working-directory", work,
+		"--store", path, "--request", "synthetic request", "--allow-coder-tools"},
+		&stdout, &stderr, VersionInfo{}); code != 1 {
+		t.Fatalf("exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("provider started: %v", err)
+	}
+	database, err := store.Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	jobs, err := database.ListJobs(context.Background(), 10)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("jobs=%v err=%v", jobs, err)
+	}
+	job := jobs[0]
+	if len(job.JobMessages) != 0 || !strings.Contains(stdout.String(), job.ID) {
+		t.Fatalf("pre-start failure did not preserve the empty Job and its ID")
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", temp)
+	fake := fakeOpenCode(t)
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), []string{"dev", "provider", "run", "--provider", "opencode",
+		"--command", fake, "--working-directory", work, "--store", path, "--job", job.ID},
+		&stdout, &stderr, VersionInfo{}); code != 0 {
+		t.Fatalf("known pre-start failure blocked the Job: exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
 func TestRunCollaboratesAndSavesLocalJob(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("taxion run currently supports Linux only")
@@ -1629,6 +1680,41 @@ func TestDevProviderReviewReceivesWorkspaceChanges(t *testing.T) {
 	}
 }
 
+func TestDevProviderReviewKeepsCoderAndEvidenceInSameWorkspace(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("workspace snapshots require Linux")
+	}
+	helper := fakeOpenCode(t)
+	work := testGitWorkspace(t)
+	t.Cleanup(func() { _ = os.RemoveAll(work + "-original") })
+	for _, file := range []string{"test-tool-permission", "require-workspace-diff", "swap-workspace-before-coder"} {
+		if err := os.WriteFile(filepath.Join(work, file), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "jobs.sqlite")
+	var stdout, stderr bytes.Buffer
+	if code := Run(context.Background(), []string{"dev", "job", "create", "--store", path,
+		"--request", "Original task: test review cycle"}, &stdout, &stderr, VersionInfo{}); code != 0 {
+		t.Fatalf("create exit=%d, stderr=%q", code, stderr.String())
+	}
+	jobID := strings.TrimPrefix(strings.Split(stdout.String(), "\n")[1], "ID: ")
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), []string{"dev", "provider", "run", "--provider", "opencode",
+		"--command", helper, "--working-directory", work, "--store", path, "--job", jobID,
+		"--review", "--allow-coder-tools"}, &stdout, &stderr, VersionInfo{}); code != 0 {
+		t.Fatalf("review exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
+	}
+	data, err := os.ReadFile(filepath.Join(work+"-original", "coder-artifact"))
+	if err != nil || string(data) != "revised output" {
+		t.Fatalf("original coder artifact=%q, err=%v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(work, "coder-artifact")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("coder touched replacement workspace: %v", err)
+	}
+}
+
 func installReviewSource(t *testing.T, directory, sourcePath, content string) {
 	t.Helper()
 	path := filepath.Join(directory, filepath.FromSlash(sourcePath))
@@ -1671,21 +1757,112 @@ func TestLocalReviewSourcesRequireExplicitTrackedLocalPaths(t *testing.T) {
 	}
 }
 
+func TestLocalReviewSourcesUseTheValidatedWorkspace(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("review source capture requires Linux")
+	}
+	work := testGitWorkspace(t)
+	sources := []string{"tracked.txt"}
+	root, err := openWorkspaceRoot(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	directory := workspaceRootDirectory(root)
+	if err := validateLocalReviewSources(context.Background(), directory, sources); err != nil {
+		t.Fatal(err)
+	}
+	replacement := testGitWorkspace(t)
+	if err := os.WriteFile(filepath.Join(replacement, "tracked.txt"), []byte("replacement secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(work, work+"-original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, work); err != nil {
+		t.Fatal(err)
+	}
+	evidence, _, err := captureLocalReviewEvidence(context.Background(), directory, sources)
+	if err == nil && strings.Contains(evidence, "replacement secret") {
+		t.Fatal("review evidence included a replacement workspace")
+	}
+}
+
+func TestMissingReviewSourceNoticesAreBounded(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("review source capture requires Linux")
+	}
+	work := testGitWorkspace(t)
+	evidence, available, err := captureLocalReviewEvidence(context.Background(), work, []string{"missing"})
+	if err != nil || available || !strings.Contains(evidence, "Source unavailable: missing") {
+		t.Fatalf("missing source evidence=%q available=%t err=%v", evidence, available, err)
+	}
+	sources := make([]string, 4000)
+	for i := range sources {
+		sources[i] = fmt.Sprintf("missing-%04d-%s", i, strings.Repeat("x", 40))
+	}
+	if _, _, err := captureLocalReviewEvidence(context.Background(), work, sources); err == nil {
+		t.Fatal("oversized missing-source evidence was accepted")
+	}
+
+	missing := "docs/" + strings.Repeat("x", 100)
+	installReviewSource(t, work, missing, "before\n")
+	if err := os.Remove(filepath.Join(work, filepath.FromSlash(missing))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "tracked.txt"), []byte(strings.Repeat("x", maxLocalReviewEvidenceBytes-150)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := captureLocalReviewEvidence(context.Background(), work, []string{"tracked.txt", missing}); err == nil {
+		t.Fatal("oversized missing-file notice was accepted")
+	}
+}
+
+func TestReviewSourceIgnoresUnrelatedIndexConflict(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("review source capture requires Linux")
+	}
+	work := testGitWorkspace(t)
+	installReviewSource(t, work, "conflict.txt", "conflict\n")
+	oid, err := workspaceGit(context.Background(), work, false, "rev-parse", "HEAD:conflict.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, work, "update-index", "--force-remove", "conflict.txt")
+	cmd := exec.Command("git", "update-index", "--index-info")
+	cmd.Dir = work
+	cmd.Env = workspaceGitEnvironment()
+	cmd.Stdin = strings.NewReader(fmt.Sprintf("100644 %s 1\tconflict.txt\n100644 %s 2\tconflict.txt\n", strings.TrimSpace(oid), strings.TrimSpace(oid)))
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("create conflict: %v: %s", err, output)
+	}
+	if err := validateLocalReviewSources(context.Background(), work, []string{"tracked.txt"}); err != nil {
+		t.Fatalf("unrelated conflict rejected selected source: %v", err)
+	}
+	if err := validateLocalReviewSources(context.Background(), work, []string{"conflict.txt"}); err == nil {
+		t.Fatal("unmerged selected source was accepted")
+	}
+	if _, err := testCaptureWorkspaceBaseline(t, work); err == nil {
+		t.Fatal("workspace diff accepted an unmerged index")
+	}
+}
+
 func TestDevProviderReviewRejectsInvalidSourcesBeforeProviderStarts(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake provider test helper uses a shell script")
+	if runtime.GOOS != "linux" {
+		t.Skip("review source capture requires Linux")
 	}
 	for _, test := range []struct {
 		name  string
+		want  string
 		setup func(t *testing.T, path string)
 	}{
-		{name: "missing", setup: func(t *testing.T, path string) {
+		{name: "missing", want: "must exist as tracked regular workspace files", setup: func(t *testing.T, path string) {
 			t.Helper()
 			if err := os.Remove(path); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{name: "symlink", setup: func(t *testing.T, path string) {
+		{name: "symlink", want: "must exist as tracked regular workspace files", setup: func(t *testing.T, path string) {
 			t.Helper()
 			if err := os.Remove(path); err != nil {
 				t.Fatal(err)
@@ -1694,13 +1871,13 @@ func TestDevProviderReviewRejectsInvalidSourcesBeforeProviderStarts(t *testing.T
 				t.Fatal(err)
 			}
 		}},
-		{name: "binary", setup: func(t *testing.T, path string) {
+		{name: "binary", want: "not bounded text", setup: func(t *testing.T, path string) {
 			t.Helper()
 			if err := os.WriteFile(path, []byte("text\x00binary"), 0600); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{name: "oversized", setup: func(t *testing.T, path string) {
+		{name: "oversized", want: "exceeds the input size limit", setup: func(t *testing.T, path string) {
 			t.Helper()
 			if err := os.WriteFile(path, []byte(strings.Repeat("x", maxLocalReviewEvidenceBytes+1)), 0600); err != nil {
 				t.Fatal(err)
@@ -1734,6 +1911,9 @@ func TestDevProviderReviewRejectsInvalidSourcesBeforeProviderStarts(t *testing.T
 				"--review", "--allow-coder-tools", "--review-source", sourcePath}
 			if code := Run(context.Background(), args, &stdout, &stderr, VersionInfo{}); code != 1 {
 				t.Fatalf("review exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
+			}
+			if !strings.Contains(stderr.String(), test.want) {
+				t.Fatalf("missing diagnostic %q: %s", test.want, stderr.String())
 			}
 			if _, err := os.Stat(providerStarted); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("Provider started for invalid source: stat err=%v", err)
@@ -2041,6 +2221,7 @@ func TestDevProviderACPHelper(t *testing.T) {
 			Method string          `json:"method"`
 			Params struct {
 				SessionID string `json:"sessionId"`
+				Cwd       string `json:"cwd"`
 				Prompt    []struct {
 					Text string `json:"text"`
 				} `json:"prompt"`
@@ -2054,6 +2235,11 @@ func TestDevProviderACPHelper(t *testing.T) {
 			_ = writer.Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID,
 				"result": map[string]any{"protocolVersion": 1}})
 		case "session/new":
+			current, currentErr := os.Stat(".")
+			requested, requestedErr := os.Stat(request.Params.Cwd)
+			if currentErr != nil || requestedErr != nil || !os.SameFile(current, requested) {
+				os.Exit(1)
+			}
 			sessionCount++
 			sessionID = fmt.Sprintf("session_test_%d_%d", os.Getpid(), sessionCount)
 			model := "opencode/big-pickle"
@@ -2081,6 +2267,12 @@ func TestDevProviderACPHelper(t *testing.T) {
 					}
 					workflowRole = "planner"
 					response = "plan"
+					if _, err := os.Stat("swap-workspace-before-coder"); err == nil {
+						dir, err := os.Getwd()
+						if err != nil || os.Rename(dir, dir+"-original") != nil || os.Mkdir(dir, 0700) != nil {
+							os.Exit(1)
+						}
+					}
 				} else if strings.Contains(prompt, "Act as the coder.") {
 					if !strings.Contains(prompt, "Original task") || !strings.Contains(prompt, "Planner plan:\nplan") {
 						os.Exit(1)

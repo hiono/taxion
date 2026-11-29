@@ -162,7 +162,19 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 		fmt.Fprintln(stderr, "Provider working directory is unavailable")
 		return 1
 	}
-	if err := validateLocalReviewSources(ctx, workingDir, reviewSources); err != nil {
+	reviewDir := workingDir
+	providerDir := workingDir
+	if runtime.GOOS == "linux" && *review && (*allowTools || len(reviewSources) > 0) {
+		root, err := openWorkspaceRoot(workingDir)
+		if err != nil {
+			return report(stderr, fmt.Errorf("open review workspace: %w", err))
+		}
+		defer root.Close()
+		reviewDir = workspaceRootDirectory(root)
+		// ACP processes must resolve the parent's descriptor, not their own.
+		providerDir = fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), root.Fd())
+	}
+	if err := validateLocalReviewSources(ctx, reviewDir, reviewSources); err != nil {
 		return report(stderr, err)
 	}
 
@@ -171,6 +183,7 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	var question controller.CommunicationOutcome
 	var database *store.Store
 	var runID string
+	var textDir string
 	if *localJobID != "" || product {
 		dbPath, err := resolveStorePath(*storePath)
 		if err != nil {
@@ -209,6 +222,13 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 		}
 		if job.IntakeProvenance != nil || job.State != domain.JobDraft {
 			return report(stderr, errors.New("dev provider conversation requires an untrusted local DRAFT Job"))
+		}
+		if product {
+			textDir, err = os.MkdirTemp("", "taxion-text-")
+			if err != nil {
+				return report(stderr, err)
+			}
+			defer os.RemoveAll(textDir)
 		}
 		runID, err = domain.NewID("op")
 		if err != nil {
@@ -253,14 +273,14 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 		promptText += "\n\nBefore answering, write one question for another agent to help with this request. Return only the question."
 	}
 	requestHash := sha256Hex(promptText)
-	configurationHash := sha256Hex(strings.Join([]string{commandPath, strings.Join(cliArgs, " "), workingDir, profile}, "\n"))
+	configurationHash := sha256Hex(strings.Join([]string{commandPath, strings.Join(cliArgs, " "), providerDir, profile}, "\n"))
 	identity := provider.Identity{
 		ProviderID: providerID, AccountID: "local-profile", SDKVersion: "acp-v1",
 		ConfigurationSHA256: configurationHash,
 	}
 	config := provider.ACPConfig{
 		Command: commandPath, Args: cliArgs,
-		WorkingDirectory: workingDir, HomeDirectory: profile, Identity: identity,
+		WorkingDirectory: providerDir, HomeDirectory: profile, Identity: identity,
 	}
 	if *backend == "opencode" {
 		config.RequiredModel = "opencode/big-pickle"
@@ -268,11 +288,6 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	textConfig := config
 	if product {
 		fmt.Fprintln(stderr, "Planner and Reviewer use text-only sessions; Provider processes run on the host without OS isolation.")
-		textDir, err := os.MkdirTemp("", "taxion-text-")
-		if err != nil {
-			return report(stderr, err)
-		}
-		defer os.RemoveAll(textDir)
 		textConfig.WorkingDirectory = textDir
 		textConfig.Args = append(append([]string(nil), cliArgs...), "--available-tools=__taxion_no_tools__", "--disable-builtin-mcps", "--no-custom-instructions")
 		textConfig.Identity.ConfigurationSHA256 = sha256Hex(strings.Join([]string{
@@ -367,7 +382,7 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 					return reportLocalErrors(stderr, err, adapter.Close())
 				}
 			}
-			reviewErr := reviewLocalJob(ctx, adapter, coderAdapter, request, start.SessionID, conversationContext, result.Content, workingDir, reviewSources, *consult, *allowTools, stderr, record)
+			reviewErr := reviewLocalJob(ctx, adapter, coderAdapter, request, start.SessionID, conversationContext, result.Content, reviewDir, reviewSources, *consult, *allowTools, stderr, record)
 			var coderCloseErr error
 			if coderAdapter != adapter {
 				coderCloseErr = coderAdapter.Close()
@@ -608,7 +623,7 @@ func captureLocalReviewEvidence(ctx context.Context, directory string, sources [
 	if len(sources) == 0 {
 		return "No additional source files were explicitly selected. Related code/spec evidence is unavailable; do not claim independent code/spec verification.\n", false, nil
 	}
-	_, _, index, err := workspacePaths(ctx, directory)
+	index, err := workspaceIndex(ctx, directory, sources)
 	if err != nil {
 		return "", false, fmt.Errorf("list tracked sources: %w", err)
 	}
@@ -619,11 +634,21 @@ func captureLocalReviewEvidence(ctx context.Context, directory string, sources [
 	defer root.Close()
 	var evidence strings.Builder
 	sourceBytes, allAvailable := 0, true
+	appendUnavailable := func(source, reason string) error {
+		notice := fmt.Sprintf("Source unavailable: %s (%s)\n\n", source, reason)
+		if evidence.Len()+len(notice) > maxLocalReviewEvidenceBytes {
+			return errors.New("Reviewer source evidence exceeds the input size limit")
+		}
+		evidence.WriteString(notice)
+		allAvailable = false
+		return nil
+	}
 	for _, source := range sources {
 		entry, ok := index[source]
 		if !ok || (entry.mode != "100644" && entry.mode != "100755") {
-			fmt.Fprintf(&evidence, "Source unavailable: %s (no longer a tracked regular file)\n\n", source)
-			allAvailable = false
+			if err := appendUnavailable(source, "no longer a tracked regular file"); err != nil {
+				return "", false, err
+			}
 			continue
 		}
 		file, exists, err := readWorkspaceFile(ctx, root, source, false, true)
@@ -631,8 +656,9 @@ func captureLocalReviewEvidence(ctx context.Context, directory string, sources [
 			return "", false, fmt.Errorf("read source %q: %w", source, err)
 		}
 		if !exists || (file.mode != "100644" && file.mode != "100755") {
-			fmt.Fprintf(&evidence, "Source unavailable: %s (not a regular workspace file)\n\n", source)
-			allAvailable = false
+			if err := appendUnavailable(source, "not a regular workspace file"); err != nil {
+				return "", false, err
+			}
 			continue
 		}
 		if file.large || len(file.data) > maxLocalReviewEvidenceBytes {
