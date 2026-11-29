@@ -103,12 +103,14 @@ func ready(args []string, stdout, stderr io.Writer, version VersionInfo) int {
 	fmt.Fprintf(stdout, `1. %[1]s init --dir <project>  Install the taxion-local agent skill.
 2. %[1]s doctor                Check local prerequisites.
 3. %[1]s provider login        Log in to the dedicated Copilot profile.
-4. %[1]s run --request "..." --working-directory <project> --allow-coder-tools
+4. %[1]s run --request "..." --working-directory <project> --allow-coder-tools [--review-source <tracked-path> ...]
 5. %[1]s job show <job-id>     Inspect the saved conversation.
 6. Inspect actual workspace changes and validation results separately.
 
-The Coder runs on the host without OS isolation. Requests and changes are sent to
-the provider. A completed conversation does not guarantee successful work or review.
+The Coder runs on the host without OS isolation. Requests, changes and selected
+review sources are sent to the provider. Without selected sources, independent
+code/spec verification is not performed. A completed conversation does not
+guarantee successful work or review, and does not record Job completion.
 Do not automatically resend an interrupted run whose outcome is unknown.
 `, bin)
 	return 0

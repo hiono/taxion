@@ -33,6 +33,14 @@ func TestInitInstallsSkillWithoutOverwriting(t *testing.T) {
 	if err != nil || execErr != nil || jsonErr != nil || binaryErr != nil || !bytes.Contains(content, pathJSON) || !bytes.Contains(content, []byte(fmt.Sprintf("%x", hash))) || !bytes.Contains(content, agentSkill) {
 		t.Fatalf("skill content: %q, err: %v", content, err)
 	}
+	for _, guidance := range []string{"do not add `--review`", "`--review-source <path>`", "does not record Job completion",
+		"private FIFO", `3>&-`, "ask the user", "confirm the displayed preview", "Never invent an answer",
+		"Planner cannot inspect the working repository", "relevant requirements, identifiers, and known constraints",
+		"approved for provider disclosure"} {
+		if !bytes.Contains(content, []byte(guidance)) {
+			t.Fatalf("generated skill missing guidance %q", guidance)
+		}
+	}
 	if code := run(); code != 0 {
 		t.Fatalf("repeat init = %d: %s", code, errOut.String())
 	}
@@ -56,7 +64,8 @@ func TestReadyAndDoctor(t *testing.T) {
 		t.Fatal(err)
 	}
 	quoted := "'" + strings.ReplaceAll(executable, "'", "'\\''") + "'"
-	if code != 0 || !strings.Contains(out.String(), quoted+" run --request") || !strings.Contains(out.String(), "0.1.1") {
+	if code != 0 || !strings.Contains(out.String(), quoted+" run --request") || !strings.Contains(out.String(), "0.1.1") ||
+		!strings.Contains(out.String(), "--review-source <tracked-path>") || !strings.Contains(out.String(), "does not record Job completion") {
 		t.Fatalf("ready = %d, output = %q, error = %q", code, out.String(), errOut.String())
 	}
 	t.Setenv("PATH", t.TempDir())

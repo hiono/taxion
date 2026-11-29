@@ -2625,6 +2625,12 @@ func TestDevProviderACPHelper(t *testing.T) {
 					if !strings.Contains(prompt, "Original task") || !strings.Contains(prompt, "test review cycle") {
 						os.Exit(1)
 					}
+					if productCycle && (!strings.Contains(prompt, "cannot inspect the working repository") ||
+						!strings.Contains(prompt, "coder will inspect files") ||
+						!strings.Contains(prompt, "specification decision is missing") ||
+						!strings.Contains(prompt, "do not ask for permission to inspect, plan, or proceed")) {
+						os.Exit(1)
+					}
 					if strings.Contains(prompt, "Continue remaining work") &&
 						(!strings.Contains(prompt, "Coder work:\ndraft") ||
 							!strings.Contains(prompt, "Paused workspace changes (historical snapshot):") ||

@@ -129,6 +129,54 @@ func TestPlannerFormInputCancellationDoesNotConsumeLaterInput(t *testing.T) {
 	}
 }
 
+func TestPlannerFormWaitsForAnswerAfterQuestion(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native forms are currently supported on Linux")
+	}
+	input, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	defer writer.Close()
+	question := make(chan string, 1)
+	result := make(chan provider.FormResponse, 1)
+	errors := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		response, err := askPlannerForm(ctx, bufio.NewReader(input), input, &bytes.Buffer{},
+			provider.FormRequest{Message: "Which?", RequestedSchema: json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}`)},
+			func(label, body string) error {
+				if label == "Planner form question:" {
+					question <- body
+				}
+				return nil
+			})
+		result <- response
+		errors <- err
+	}()
+	select {
+	case body := <-question:
+		if !strings.Contains(body, "Which?") || !strings.Contains(body, `"answer"`) {
+			t.Fatalf("question = %q", body)
+		}
+	case <-ctx.Done():
+		t.Fatal("question was not delivered")
+	}
+	if _, err := writer.WriteString("chosen\nyes\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case response := <-result:
+		if err := <-errors; err != nil || response.Action != "accept" || response.Content["answer"] != "chosen" {
+			t.Fatalf("response=%#v err=%v", response, err)
+		}
+	case <-ctx.Done():
+		t.Fatal("form did not resume")
+	}
+}
+
 func formTestInput(t *testing.T, text string) *os.File {
 	t.Helper()
 	file, err := os.CreateTemp(t.TempDir(), "form-input")

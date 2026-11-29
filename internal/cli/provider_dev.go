@@ -280,9 +280,15 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	plannerQuestionInstruction := localQuestionInstruction("user")
 	if nativePlannerForm {
 		plannerQuestionInstruction = "If you need clarification from the user before continuing, use ask_user. Ask only when needed."
+		if product {
+			plannerQuestionInstruction = "If a specification decision is missing, use ask_user; do not ask for permission to inspect, plan, or proceed."
+		}
 	}
 	if *review {
 		promptText += "\n\nAct as the planner. Give the coder a concise plan for this request."
+		if product {
+			promptText += " You cannot inspect the working repository. Base the plan on the provided information and any answers; the coder will inspect files and implement the work."
+		}
 		promptText += "\n\n" + plannerQuestionInstruction
 	} else if *consult {
 		promptText += "\n\nBefore answering, write one question for another agent to help with this request. Return only the question."
