@@ -273,7 +273,7 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 
 	conversationContext := promptText
 	if resuming {
-		conversationContext += "\n\nContinue from the saved conversation and current working directory. Past workspace diffs are historical evidence, not proof of the current state. The workspace diff for this run covers only changes made during this run; inspect current files when needed. Do not automatically repeat completed operations or resend uncertain operations; ask the user when confirmation is needed."
+		conversationContext += "\n\nContinue from the saved conversation and current working directory. Past workspace diffs are historical evidence, not proof of the current state. The workspace diff includes only differences relative to the workspace baseline captured after the Planner completed and before the Coder started; earlier changes are not included and require separate inspection. Inspect current files when needed. Do not automatically repeat completed operations or resend uncertain operations; ask the user when confirmation is needed."
 		promptText = conversationContext
 	}
 	if *review {
@@ -580,7 +580,7 @@ func reviewLocalJob(ctx context.Context, adapter, coderAdapter *provider.ACPAdap
 		if err != nil {
 			return err
 		}
-		reviewContext = "\n\nReview the supplied changes and state any missing context. Do not claim to have inspected omitted files.\n\nWorkspace changes:\n" + reviewChanges
+		reviewContext = "\n\nReview the supplied changes, which are the workspace diff from the baseline captured after the Planner completed and before the Coder started. Changes already present at that baseline are not included and require separate inspection. State any missing context and do not claim to have inspected omitted files.\n\nWorkspace changes:\n" + reviewChanges
 	}
 	reviewerPrompt := "Act as the reviewer. Review the coder's work against the request and plan; give concrete feedback, or say no changes are needed.\n\n" +
 		localReviewGuidance +
@@ -657,7 +657,7 @@ func reviewLocalJob(ctx context.Context, adapter, coderAdapter *provider.ACPAdap
 		if err != nil {
 			return err
 		}
-		reviewContext = "\n\nReview the supplied changes and state any missing context. Do not claim to have inspected omitted files.\n\nWorkspace changes:\n" + reviewChanges
+		reviewContext = "\n\nReview the supplied changes, which include only differences relative to the workspace baseline captured after the Planner completed and before the Coder started. Earlier changes are not included and require separate inspection. State any missing context and do not claim to have inspected omitted files.\n\nWorkspace changes:\n" + reviewChanges
 	}
 	reviewPrompt := "Act as an independent reviewer in a fresh session. Re-review the revised work against the original request, plan, supplied evidence, and current workspace changes. Treat the previous review and Coder's finding-by-finding decisions as hypotheses, not authority; independently verify them, report any remaining valid finding or unsupported claim, and state when needed context is missing.\n\n" +
 		localReviewGuidance +
