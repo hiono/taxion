@@ -1004,7 +1004,6 @@ func TestRunRequiresRequestAndCoderOptIn(t *testing.T) {
 		{"run"},
 		{"run", "--request", "edit a file"},
 		{"run", "--allow-coder-tools"},
-		{"run", "--request", "edit a file", "--allow-coder-tools", "--job", "job_existing"},
 		{"run", "--request", "edit a file", "--allow-coder-tools", "--provider", "opencode"},
 		{"run", "--request", "edit a file", "--allow-coder-tools", "--command", "/tmp/other-acp"},
 	} {
@@ -1181,6 +1180,74 @@ func TestRunCollaboratesAndSavesLocalJob(t *testing.T) {
 				t.Fatalf("job=%#v err=%v", job, err)
 			}
 		})
+	}
+}
+
+func TestRunPausesAndContinuesSavedWork(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("taxion run currently supports Linux only")
+	}
+	helper := fakeCopilot(t)
+	t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	work := testGitWorkspace(t)
+	if err := os.WriteFile(filepath.Join(work, "test-tool-permission"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "jobs.sqlite")
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{"run", "--working-directory", work, "--store", path,
+		"--request", "Original task: test review cycle", "--allow-coder-tools", "--pause-after-coder"}, &stdout, &stderr, VersionInfo{})
+	if code != 0 || !strings.Contains(stdout.String(), "Paused after Coder") ||
+		!strings.Contains(stdout.String(), "Paused workspace changes (historical snapshot):") ||
+		!strings.Contains(stdout.String(), "+coder output") || strings.Contains(stdout.String(), "Reviewer feedback:") {
+		t.Fatalf("pause exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
+	}
+	jobID := strings.TrimPrefix(strings.Split(stdout.String(), "\n")[0], "Local Job ID: ")
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(context.Background(), []string{"run", "--working-directory", work, "--store", path, "--job", jobID,
+		"--request", "Continue remaining work", "--allow-coder-tools"}, &stdout, &stderr, VersionInfo{})
+	if code != 0 || !strings.Contains(stdout.String(), "Reviewer re-review:") ||
+		!strings.Contains(stdout.String(), "review complete") {
+		t.Fatalf("continue exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if data, err := os.ReadFile(filepath.Join(work, "coder-artifact")); err != nil || string(data) != "revised output" {
+		t.Fatalf("continued work=%q, err=%v", data, err)
+	}
+	database, err := store.Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	jobs, err := database.ListJobs(context.Background(), 10)
+	if err != nil || len(jobs) != 1 || jobs[0].ID != jobID {
+		t.Fatalf("jobs=%v err=%v", jobs, err)
+	}
+}
+
+func TestRunDoesNotContinueUnresolvedJob(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("taxion run currently supports Linux only")
+	}
+	helper := fakeCopilot(t)
+	t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	work := testGitWorkspace(t)
+	path := filepath.Join(t.TempDir(), "jobs.sqlite")
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{"run", "--working-directory", work, "--store", path,
+		"--request", "simulate provider failure", "--allow-coder-tools"}, &stdout, &stderr, VersionInfo{})
+	if code == 0 || !strings.HasPrefix(stdout.String(), "Local Job ID: ") {
+		t.Fatalf("initial exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
+	}
+	jobID := strings.TrimPrefix(strings.Split(stdout.String(), "\n")[0], "Local Job ID: ")
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(context.Background(), []string{"run", "--working-directory", work, "--store", path,
+		"--job", jobID, "--request", "continue", "--allow-coder-tools"}, &stdout, &stderr, VersionInfo{})
+	if code == 0 || !strings.Contains(stderr.String(), "previous local run is unresolved or untracked; do not resend") {
+		t.Fatalf("continue exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
 	}
 }
 
@@ -2475,6 +2542,13 @@ func TestDevProviderACPHelper(t *testing.T) {
 					os.Exit(1)
 				} else if strings.Contains(prompt, "Act as the planner.") {
 					if !strings.Contains(prompt, "Original task") || !strings.Contains(prompt, "test review cycle") {
+						os.Exit(1)
+					}
+					if strings.Contains(prompt, "Continue remaining work") &&
+						(!strings.Contains(prompt, "Coder work:\ndraft") ||
+							!strings.Contains(prompt, "Paused workspace changes (historical snapshot):") ||
+							!strings.Contains(prompt, "+coder output") ||
+							!strings.Contains(prompt, "Do not automatically repeat completed operations")) {
 						os.Exit(1)
 					}
 					workflowRole = "planner"
