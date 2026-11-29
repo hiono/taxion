@@ -1698,8 +1698,11 @@ func TestDevProviderReviewRejectsInvalidSourcesBeforeProviderStarts(t *testing.T
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			helper := fakeOpenCode(t)
 			work := testGitWorkspace(t)
+			helper := filepath.Join(t.TempDir(), "opencode")
+			if err := os.WriteFile(helper, []byte("#!/bin/sh\n: > provider-started\nexit 1\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
 			const sourcePath = "docs/review-contract.txt"
 			installReviewSource(t, work, sourcePath, "review context\n")
 			test.setup(t, filepath.Join(work, filepath.FromSlash(sourcePath)))
@@ -1715,8 +1718,7 @@ func TestDevProviderReviewRejectsInvalidSourcesBeforeProviderStarts(t *testing.T
 			jobID := strings.TrimPrefix(strings.Split(stdout.String(), "\n")[1], "ID: ")
 			stdout.Reset()
 			stderr.Reset()
-			providerStarted := filepath.Join(t.TempDir(), "provider-started")
-			t.Setenv("TAXION_TEST_PROVIDER_STARTED", providerStarted)
+			providerStarted := filepath.Join(work, "provider-started")
 			args := []string{"dev", "provider", "run", "--provider", "opencode", "--command", helper,
 				"--working-directory", work, "--store", storePath, "--job", jobID,
 				"--review", "--allow-coder-tools", "--review-source", sourcePath}
@@ -2036,11 +2038,6 @@ func TestDevProviderACPHelper(t *testing.T) {
 		}
 		switch request.Method {
 		case "initialize":
-			if marker := os.Getenv("TAXION_TEST_PROVIDER_STARTED"); marker != "" {
-				if err := os.WriteFile(marker, nil, 0600); err != nil {
-					os.Exit(1)
-				}
-			}
 			_ = writer.Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID,
 				"result": map[string]any{"protocolVersion": 1}})
 		case "session/new":
