@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -39,6 +40,9 @@ func testGitWorkspace(t *testing.T) string {
 
 func testCaptureWorkspaceBaseline(t *testing.T, dir string) (*workspaceBaseline, error) {
 	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("workspace snapshots require Linux")
+	}
 	baseline, err := captureWorkspaceBaseline(context.Background(), dir)
 	if baseline != nil {
 		t.Cleanup(func() { _ = baseline.close() })
@@ -154,7 +158,7 @@ func TestWorkspaceDiffDoesNotFollowNewSymlinks(t *testing.T) {
 }
 
 func TestWorkspaceDiffOutsideGitIsExplicitlyUnavailable(t *testing.T) {
-	baseline, err := testCaptureWorkspaceBaseline(t, t.TempDir())
+	baseline, err := captureWorkspaceBaseline(context.Background(), t.TempDir())
 	if err != nil || baseline != nil {
 		t.Fatalf("baseline = %#v, error = %v", baseline, err)
 	}
@@ -162,6 +166,17 @@ func TestWorkspaceDiffOutsideGitIsExplicitlyUnavailable(t *testing.T) {
 	diff, err := baseline.diff(context.Background())
 	if err != nil || !strings.Contains(diff, "actual file changes were not inspected") {
 		t.Fatalf("diff = %q, error = %v", diff, err)
+	}
+}
+
+func TestWorkspaceBaselineUnsupportedOnNonLinux(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("Linux supports workspace snapshots")
+	}
+	dir := testGitWorkspace(t)
+	if _, err := captureWorkspaceBaseline(context.Background(), dir); err == nil ||
+		!strings.Contains(err.Error(), "safe workspace snapshots are unsupported on this platform") {
+		t.Fatalf("unexpected workspace snapshot error: %v", err)
 	}
 }
 

@@ -1603,6 +1603,9 @@ func TestDevProviderReviewAllowsOnlyCoderToolsWhenRequested(t *testing.T) {
 }
 
 func TestDevProviderReviewReceivesWorkspaceChanges(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reviewing workspace changes requires Linux workspace snapshots")
+	}
 	helper := fakeOpenCode(t)
 	work := testGitWorkspace(t)
 	for _, file := range []string{"test-tool-permission", "require-workspace-diff"} {
@@ -2360,6 +2363,12 @@ func TestDevProviderRunRejectsUnknownProvider(t *testing.T) {
 func TestCopilotProfileEnvironmentUsesAllowlist(t *testing.T) {
 	profile := filepath.Join(t.TempDir(), "private-profile")
 	t.Setenv("PATH", "/trusted/bin")
+	if runtime.GOOS == "windows" {
+		if err := os.Unsetenv("PATH"); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("pAtH", "/trusted/bin")
+	}
 	t.Setenv("TMPDIR", "/tmp/taxion")
 	t.Setenv("LANG", "C.UTF-8")
 	t.Setenv("LC_ALL", "C.UTF-8")

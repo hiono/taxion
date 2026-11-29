@@ -772,9 +772,12 @@ func copilotProfileEnvironment(profile string) []string {
 	}
 	environment := make([]string, 0, len(allowed)+4)
 	for _, entry := range os.Environ() {
-		name, _, _ := strings.Cut(entry, "=")
+		name, value, _ := strings.Cut(entry, "=")
+		if runtime.GOOS == "windows" {
+			name = strings.ToUpper(name)
+		}
 		if _, keep := allowed[name]; keep {
-			environment = append(environment, entry)
+			environment = append(environment, name+"="+value)
 		}
 	}
 	environment = append(environment,
