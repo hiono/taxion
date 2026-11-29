@@ -3,10 +3,12 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -38,11 +40,37 @@ func testGitWorkspace(t *testing.T) string {
 
 func testCaptureWorkspaceBaseline(t *testing.T, dir string) (*workspaceBaseline, error) {
 	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("workspace snapshots require Linux")
+	}
 	baseline, err := captureWorkspaceBaseline(context.Background(), dir)
 	if baseline != nil {
 		t.Cleanup(func() { _ = baseline.close() })
 	}
 	return baseline, err
+}
+
+func TestReviewSourceReadIsBounded(t *testing.T) {
+	input := strings.Repeat("x", maxWorkspaceDiffBytes+1024)
+	reader := strings.NewReader(input)
+	file, err := snapshotReviewData(reader, "100644")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read := len(input) - reader.Len(); read != maxLocalReviewEvidenceBytes+1 || len(file.data) != read {
+		t.Fatalf("read %d bytes and retained %d; want %d", read, len(file.data), maxLocalReviewEvidenceBytes+1)
+	}
+}
+
+func TestWorkspaceSnapshotStillHashesWholeLargeFile(t *testing.T) {
+	input := bytes.Repeat([]byte("x"), maxWorkspaceDiffBytes+1024)
+	file, err := snapshotData(bytes.NewReader(input), "100644")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !file.large || file.hash != sha256.Sum256(input) {
+		t.Fatal("large workspace file was not fully hashed")
+	}
 }
 
 func TestWorkspaceDiffExcludesPreexistingUntrackedFiles(t *testing.T) {
@@ -88,6 +116,28 @@ func TestWorkspaceDiffExcludesPreexistingUntrackedFiles(t *testing.T) {
 	}
 }
 
+func TestWorkspaceDiffDoesNotReadReplacementRoot(t *testing.T) {
+	dir := testGitWorkspace(t)
+	baseline, err := testCaptureWorkspaceBaseline(t, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := testGitWorkspace(t)
+	if err := os.WriteFile(filepath.Join(replacement, "tracked.txt"), []byte("replacement secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir, dir+"-original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, dir); err != nil {
+		t.Fatal(err)
+	}
+	diff, err := baseline.diff(context.Background())
+	if err == nil && strings.Contains(diff, "replacement secret") {
+		t.Fatal("workspace diff included a replacement workspace")
+	}
+}
+
 func TestWorkspaceDiffUsesWorkingSubdirectory(t *testing.T) {
 	dir := testGitWorkspace(t)
 	subdir := filepath.Join(dir, "subdir")
@@ -130,7 +180,7 @@ func TestWorkspaceDiffDoesNotFollowNewSymlinks(t *testing.T) {
 }
 
 func TestWorkspaceDiffOutsideGitIsExplicitlyUnavailable(t *testing.T) {
-	baseline, err := testCaptureWorkspaceBaseline(t, t.TempDir())
+	baseline, err := captureWorkspaceBaseline(context.Background(), t.TempDir())
 	if err != nil || baseline != nil {
 		t.Fatalf("baseline = %#v, error = %v", baseline, err)
 	}
@@ -138,6 +188,17 @@ func TestWorkspaceDiffOutsideGitIsExplicitlyUnavailable(t *testing.T) {
 	diff, err := baseline.diff(context.Background())
 	if err != nil || !strings.Contains(diff, "actual file changes were not inspected") {
 		t.Fatalf("diff = %q, error = %v", diff, err)
+	}
+}
+
+func TestWorkspaceBaselineUnsupportedOnNonLinux(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("Linux supports workspace snapshots")
+	}
+	dir := testGitWorkspace(t)
+	if _, err := captureWorkspaceBaseline(context.Background(), dir); err == nil ||
+		!strings.Contains(err.Error(), "safe workspace snapshots are unsupported on this platform") {
+		t.Fatalf("unexpected workspace snapshot error: %v", err)
 	}
 }
 

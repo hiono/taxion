@@ -41,7 +41,7 @@ Taxion は、最初から完全な要求仕様や実装手順を利用者へ要�
 - `taxion dev provider run --provider opencode --prompt "..."`：OpenCodeの`opencode/big-pickle`を一時プロファイルで起動するスモークテストです。Jobには接続されません。
 - `taxion dev provider run --provider opencode --job <local-job-id>`：未認証のローカルDRAFT Jobに限り、依頼と過去の会話を自然言語でProviderへ渡し、Controller / Orchestrator間の記録として同じJobへ保存します。`--prompt`を省略するとJobの依頼を使います。各実行は新しいSessionを開始し、履歴のコピーで文脈を再構成します。Provider失敗時も送信前に保存した入力は残ります。取得した応答は保存してからProviderを終了します。認可済みJob実行やAgent間自動配送ではありません。
 - 上記に `--consult` を付けると、主Agentの質問を別Sessionへ渡し、その回答を同じ主Agent Sessionへ戻します。質問・回答はOrchestratorによる記録として返信関係をつけて順に保存し、失敗時も保存済みの内容は残ります。質問を必ず一回求める開発用の実験であり、RoleExecution間の配送や終了後のSession再開ではありません。
-- 上記に `--review` を付けると、Plannerの計画をCoderへ、CoderのテキストをReviewerへ渡し、指摘を同じCoder Sessionへ戻した後、同じReviewer Sessionで再レビューします。`--consult` も付けると、Coderに質問を一つ求め、同じPlanner Sessionの回答を同じCoder Sessionへ戻してから作業を続けます。各応答はOrchestratorの記録として順に保存します。既定ではツール権限要求を拒否します。
+- 上記に `--review` を付けると、Plannerの計画をCoderへ、CoderのテキストをReviewerへ渡し、指摘を同じCoder Sessionへ戻した後、必要な文脈を新しいReviewer Sessionへ渡して再レビューします。`--consult` も付けると、Coderに質問を一つ求め、同じPlanner Sessionの回答を同じCoder Sessionへ戻してから作業を続けます。各応答はOrchestratorの記録として順に保存します。既定ではツール権限要求を拒否します。
 - `--review --allow-coder-tools` はCoderのツール権限要求を許可し、作業ディレクトリのファイルを直接編集できるようにします。**OS隔離はなく、Coderはディレクトリ外やネットワークにもアクセスできます。** 失敗時も変更は残り、終了後の子プロセス停止は保証されません。PlannerとReviewerのツール権限要求は引き続き拒否しますが、Provider自体もOSで隔離されていません。正式なJob実行ではありません。
 - Gitリポジトリでは、Coder開始前の作業ファイルとindexを基準とした差分をReviewerのProviderへ送ります。既存の未追跡ファイルへの変更も含みます。無視された未追跡ファイル、作業ディレクトリ外、バイナリとsubmoduleの内容は含みません。変更・削除された行や別名にコピーされた内容は送信されるため、秘密情報を含む作業領域には注意してください。作業領域は取得中・取得後にも変更されうるため、差分は完全な独立検証を保証しません。Gitリポジトリでない場合など、Gitの確認ができない場合は警告してテキストのみをレビューします。未解決の競合、8 MiBを超える変更ファイルや差分などの取得エラーでは終了し、変更は残ります。比較用の一時ファイルは所有者のみが読めるディレクトリに置いて削除しますが、強制終了時には残ることがあります。
 - `taxion job show <job-id>`：Jobの現在の内容をJSONで表示します。
@@ -73,7 +73,7 @@ OpenCodeでは送信前にACP Sessionが`opencode/big-pickle`を選択中と報�
 
 JobはSQLiteへtransactionで保存し、Command receiptとpayload hashを照合します。既定の保存先はOSのユーザー設定ディレクトリ配下の taxion/jobs.sqlite です。`--store` で保存先を明示できます。
 
-保存形式はschema version 3です。Taxionのversion 1・2は移行せず拒否するため、以前のデータを残す場合は別の`--store`を指定してください。利用量の確認と制限はProviderに任せ、Taxionには記録しません。
+保存形式はschema version 5です。旧版からの更新前に旧Taxionプロセスを停止し、DBをバックアップしてください。version 3はDBを開いたとき自動更新され、旧版では開けなくなります。会話のある旧ローカルJobは、正常終了済みでも会話は読めますが、同じJobでのProvider実行はできません。[更新・バックアップ手順](docs/usage.md#保存先)と未完了Jobの制約を確認してください。利用量の確認と制限はProviderに任せ、Taxionには記録しません。
 
 UnixではSQLiteを開く前にデータベースと既存のjournalファイルの権限を所有者のみの読み書きに制限します。保存先には、ほかのユーザーがファイルを置き換えられないディレクトリを指定してください。
 

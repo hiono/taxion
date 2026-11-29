@@ -21,6 +21,10 @@ archives:
   - id: taxion
     ids:
       - taxion
+    files:
+      - README.md
+      - docs/*.md
+      - docs/**/*.md
     formats:
       - tar.gz
     format_overrides:

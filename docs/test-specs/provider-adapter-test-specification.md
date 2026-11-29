@@ -247,4 +247,8 @@ E2 test-only policyはテストコードからのみ利用可能とし、本番c
 
 Windows vet / test / buildおよびGoReleaser snapshot cross-build（macOS target含む）をPull Requestごとに必須実行する。
 
+0.2.0の公開判定に限り、Windows固有の非本質的なOS差による失敗と、その失敗のみを理由に未実施となった後続ステップをゲートにしない。検証の実行要件は変更せず、失敗とWindowsの未検証範囲を明記する。未評価の問題や安全・データ保全上の懸念は非本質的と決めつけず別途判断する。配布対象やサポート方針は変更しない。
+
+PR #73の `f05c19a31fba8773c5bd1ee15a5ad840994f3fb8` を対象とするCI run `46245429562` では、Windowsのvetは成功し、テストは4件失敗、buildは未実行だった。1件はUnixの `0700` 権限をWindowsで期待するテスト、3件はACP終了関連で未評価。Windowsの動作全体とACLによる権限保護は未検証である。
+
 CI成功はE2の証拠である。E4 / E5 / E6の完了を意味しない。

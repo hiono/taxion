@@ -29,8 +29,14 @@ var (
 	ErrUnsupportedSchema   = errors.New("unsupported database schema version")
 )
 
-// schemaVersion identifies the single supported fresh schema. Older schemas are rejected; no migration path is retained.
-const schemaVersion = 3
+// Version 5 is distinct from the separate 0.4 development schema.
+const schemaVersion = 5
+
+const createLocalProviderGuardTable = `CREATE TABLE local_provider_guard (
+	job_id TEXT PRIMARY KEY REFERENCES job_aggregates(job_id),
+	run_id TEXT NOT NULL,
+	completed_revision INTEGER
+)`
 
 const createLocalDraftJobCommandType = "CreateJob"
 const createTrustedDraftJobCommandType = "CreateTrustedDraftJob"
@@ -143,7 +149,7 @@ func (s *Store) initialize(ctx context.Context) error {
 	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return fmt.Errorf("read SQLite schema version: %w", err)
 	}
-	if version != 0 && version != schemaVersion {
+	if version != 0 && version != 3 && version != schemaVersion {
 		return fmt.Errorf("%w: database=%d supported=%d", ErrUnsupportedSchema, version, schemaVersion)
 	}
 	for _, statement := range []string{
@@ -158,8 +164,10 @@ func (s *Store) initialize(ctx context.Context) error {
 	if version == schemaVersion {
 		return nil
 	}
-	if _, err := conn.ExecContext(ctx, "PRAGMA journal_mode = WAL"); err != nil {
-		return fmt.Errorf("enable SQLite WAL: %w", err)
+	if version == 0 {
+		if _, err := conn.ExecContext(ctx, "PRAGMA journal_mode = WAL"); err != nil {
+			return fmt.Errorf("enable SQLite WAL: %w", err)
+		}
 	}
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return fmt.Errorf("begin SQLite schema transaction: %w", err)
@@ -173,6 +181,19 @@ func (s *Store) initialize(ctx context.Context) error {
 
 	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return fmt.Errorf("recheck SQLite schema version: %w", err)
+	}
+	if version == 3 {
+		if _, err := conn.ExecContext(ctx, createLocalProviderGuardTable); err != nil {
+			return fmt.Errorf("create local Provider guard: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+			return fmt.Errorf("upgrade SQLite schema version: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+			return fmt.Errorf("commit SQLite schema upgrade: %w", err)
+		}
+		committed = true
+		return nil
 	}
 	if version != 0 {
 		if version == schemaVersion {
@@ -205,6 +226,7 @@ func (s *Store) initialize(ctx context.Context) error {
 			receipt_json TEXT NOT NULL,
 			created_at TEXT NOT NULL
 		)`,
+		createLocalProviderGuardTable,
 	}
 	for _, statement := range statements {
 		if _, err := conn.ExecContext(ctx, statement); err != nil {
