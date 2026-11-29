@@ -2,6 +2,13 @@ module github.com/hiono/taxion
 
 go 1.26.0
 
+retract (
+	// Former version series; v0.8.3 is self-retracted metadata only, not a user release.
+	[v0.6.0, v0.8.3]
+	// Superseded by v0.5.4 after the version-series reset and MIT license restoration; not deleted.
+	[v0.1.0, v0.5.3]
+)
+
 require (
 	github.com/coreos/go-oidc/v3 v3.21.0
 	golang.org/x/oauth2 v0.36.0
@@ -10,8 +17,8 @@ require (
 
 require (
 	cloud.google.com/go/compute/metadata v0.3.0 // indirect
-	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
+	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
