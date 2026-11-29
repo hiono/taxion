@@ -13,10 +13,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1012,6 +1014,66 @@ func TestRunRequiresRequestAndCoderOptIn(t *testing.T) {
 	}
 }
 
+func TestRunStopsBeforeProviderWhenJobIDCannotBeWritten(t *testing.T) {
+	if os.Getenv("TAXION_TEST_BROKEN_PIPE") == "1" {
+		os.Exit(Run(context.Background(), []string{"run", "--working-directory", os.Getenv("TAXION_TEST_WORKDIR"),
+			"--store", os.Getenv("TAXION_TEST_STORE"), "--request", "synthetic request", "--allow-coder-tools"},
+			os.Stdout, os.Stderr, VersionInfo{}))
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("taxion run currently supports Linux only")
+	}
+	for _, brokenPipe := range []bool{false, true} {
+		t.Run(fmt.Sprintf("broken-pipe=%t", brokenPipe), func(t *testing.T) {
+			helper := fakeCopilot(t)
+			marker := filepath.Join(t.TempDir(), "provider-started")
+			script := "#!/bin/sh\n: > '" + strings.ReplaceAll(marker, "'", "'\\''") + "'\nexit 1\n"
+			if err := os.WriteFile(helper, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			path, work := filepath.Join(t.TempDir(), "jobs.sqlite"), t.TempDir()
+			if brokenPipe {
+				t.Setenv("TAXION_TEST_BROKEN_PIPE", "1")
+				t.Setenv("TAXION_TEST_WORKDIR", work)
+				t.Setenv("TAXION_TEST_STORE", path)
+				read, write, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				read.Close()
+				defer write.Close()
+				cmd := exec.Command(os.Args[0], "-test.run=^TestRunStopsBeforeProviderWhenJobIDCannotBeWritten$")
+				cmd.Stdout = write
+				if err := cmd.Run(); err == nil {
+					t.Fatal("expected broken pipe to stop the command")
+				}
+			} else {
+				output := cliWriterFunc(func([]byte) (int, error) { return 0, io.ErrClosedPipe })
+				var stderr bytes.Buffer
+				code := Run(context.Background(), []string{"run", "--working-directory", work,
+					"--store", path, "--request", "synthetic request", "--allow-coder-tools"}, output, &stderr, VersionInfo{})
+				if code != 1 || !strings.Contains(stderr.String(), "Job ID") || !strings.Contains(stderr.String(), "job list") {
+					t.Fatalf("exit=%d, stderr=%q", code, &stderr)
+				}
+			}
+			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("provider started despite failed Job ID output: %v", err)
+			}
+			database, err := store.Open(context.Background(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer database.Close()
+			jobs, err := database.ListJobs(context.Background(), 10)
+			if err != nil || len(jobs) != 1 || len(jobs[0].JobMessages) != 0 {
+				t.Fatalf("saved jobs=%#v, err=%v", jobs, err)
+			}
+		})
+	}
+}
+
 func TestRunCollaboratesAndSavesLocalJob(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("taxion run currently supports Linux only")
@@ -1038,7 +1100,8 @@ func TestRunCollaboratesAndSavesLocalJob(t *testing.T) {
 			code := Run(context.Background(), args, &stdout, &stderr, VersionInfo{})
 			if code != 0 || !strings.Contains(stdout.String(), "Reviewer re-review:\n"+localReviewEvidenceNotice) ||
 				!strings.Contains(stdout.String(), "review complete") ||
-				!strings.Contains(stdout.String(), "Local collaboration saved") {
+				!strings.Contains(stdout.String(), "Local collaboration saved") ||
+				!strings.Contains(stderr.String(), "do not resume or start another Job") {
 				t.Fatalf("exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
 			}
 			if data, err := os.ReadFile(filepath.Join(work, "coder-artifact")); err != nil || string(data) != "revised output" {
@@ -1082,7 +1145,8 @@ func TestRunPreservesRequestWhenProviderFails(t *testing.T) {
 		"--working-directory", t.TempDir(), "--store", path,
 		"--request", "simulate provider failure", "--allow-coder-tools"},
 		&stdout, &stderr, VersionInfo{})
-	if code != 1 || !strings.Contains(stdout.String(), "Local Job ID:") {
+	if code != 1 || !strings.Contains(stdout.String(), "Local Job ID:") ||
+		!strings.Contains(stderr.String(), "do not resume or start another Job") {
 		t.Fatalf("exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
 	}
 	database, err := store.Open(context.Background(), path)
@@ -1409,6 +1473,11 @@ func TestDevProviderReviewCycle(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			helper := fakeOpenCode(t)
 			work := t.TempDir()
+			if test.consult {
+				if err := os.WriteFile(filepath.Join(work, "require-review-consult"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if test.fail != "" {
 				if err := os.WriteFile(filepath.Join(work, test.fail), nil, 0600); err != nil {
 					t.Fatal(err)
@@ -1873,6 +1942,12 @@ func TestDevProviderACPHelper(t *testing.T) {
 	productCycle := false
 	sessionCount := 0
 	sessionID := ""
+	checkReviewConsultation := func(prompt string) bool {
+		if _, err := os.Stat("require-review-consult"); err != nil {
+			return true
+		}
+		return strings.Contains(prompt, "\n\nCoder question:\ncoder question\n\nPlanner answer:\nplanner answer")
+	}
 	for scanner.Scan() {
 		var request struct {
 			ID     json.RawMessage `json:"id"`
@@ -1957,7 +2032,15 @@ func TestDevProviderACPHelper(t *testing.T) {
 					if _, err := os.Stat("review-fail"); err == nil {
 						os.Exit(1)
 					}
+					if !checkReviewConsultation(prompt) {
+						os.Exit(1)
+					}
 					if !strings.Contains(prompt, "Planner plan:\nplan") || !strings.Contains(prompt, "Coder work:\ndraft") {
+						os.Exit(1)
+					}
+					if !strings.Contains(prompt, "source references and relevant excerpts you actually inspected") ||
+						!strings.Contains(prompt, "natural-language correction prompt") ||
+						!strings.Contains(prompt, "without a correction prompt") {
 						os.Exit(1)
 					}
 					if _, err := os.Stat("require-explicit-review-source"); err == nil {
@@ -2005,6 +2088,8 @@ func TestDevProviderACPHelper(t *testing.T) {
 					}
 					coderRevision = true
 					if !strings.Contains(prompt, "untrusted hypothesis") ||
+						!strings.Contains(prompt, "Reviewer source inputs are not automatically supplied to you") ||
+						!strings.Contains(prompt, "do not claim independent verification") ||
 						!strings.Contains(prompt, "leave false positives, already-resolved issues, and out-of-scope findings unchanged") ||
 						!strings.Contains(prompt, "explain the evidence for each decision") ||
 						!strings.Contains(prompt, "list changed files, relevant code/spec/acceptance sources you actually inspected") {
@@ -2019,6 +2104,13 @@ func TestDevProviderACPHelper(t *testing.T) {
 				} else if strings.Contains(prompt, "Act as an independent reviewer in a fresh session.") {
 					reviewerSessionID, err := os.ReadFile(os.Getenv("TAXION_TEST_REVIEW_SESSION_FILE"))
 					if err != nil || strings.TrimSpace(string(reviewerSessionID)) == sessionID {
+						os.Exit(1)
+					}
+					if !checkReviewConsultation(prompt) {
+						os.Exit(1)
+					}
+					if !strings.Contains(prompt, "source references and relevant excerpts you actually inspected") ||
+						!strings.Contains(prompt, "natural-language correction prompt") {
 						os.Exit(1)
 					}
 					for _, evidence := range []string{
