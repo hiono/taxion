@@ -169,12 +169,14 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	promptText := *prompt
 	var communication *controller.CommunicationController
 	var question controller.CommunicationOutcome
+	var database *store.Store
+	var runID string
 	if *localJobID != "" || product {
 		dbPath, err := resolveStorePath(*storePath)
 		if err != nil {
 			return report(stderr, err)
 		}
-		database, err := store.Open(ctx, dbPath)
+		database, err = store.Open(ctx, dbPath)
 		if err != nil {
 			return report(stderr, err)
 		}
@@ -207,6 +209,13 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 		}
 		if job.IntakeProvenance != nil || job.State != domain.JobDraft {
 			return report(stderr, errors.New("dev provider conversation requires an untrusted local DRAFT Job"))
+		}
+		runID, err = domain.NewID("op")
+		if err != nil {
+			return report(stderr, err)
+		}
+		if err := database.ClaimLocalProviderRun(ctx, job.ID, job.Revision, runID); err != nil {
+			return report(stderr, err)
 		}
 		if strings.TrimSpace(promptText) == "" {
 			promptText = job.Request
@@ -282,10 +291,13 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	if *localJobID != "" {
 		jobID = *localJobID
 	}
-	operationID, err := domain.NewID("op")
-	if err != nil {
-		_ = adapter.Close()
-		return report(stderr, err)
+	operationID := runID
+	if operationID == "" {
+		operationID, err = domain.NewID("op")
+		if err != nil {
+			_ = adapter.Close()
+			return report(stderr, err)
+		}
 	}
 	roleExecutionID, err := domain.NewID("exec")
 	if err != nil {
@@ -300,6 +312,14 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	if err := request.Validate(); err != nil {
 		_ = adapter.Close()
 		return report(stderr, err)
+	}
+	finish := func() int {
+		if database != nil {
+			if err := database.CompleteLocalProviderRun(ctx, jobID, runID); err != nil {
+				return report(stderr, err)
+			}
+		}
+		return 0
 	}
 	fmt.Fprintln(stderr, "Provider child processes may continue modifying files after completion or interruption; keep the working directory isolated until their status is verified.")
 	defer fmt.Fprintln(stderr, "Provider child processes may still modify the working directory; keep it isolated and do not resume or start another Job until their status is verified.")
@@ -358,6 +378,9 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 			if err := adapter.Close(); err != nil {
 				return report(stderr, fmt.Errorf("%s process did not close cleanly: %w", cliName, err))
 			}
+			if code := finish(); code != 0 {
+				return code
+			}
 			if product {
 				fmt.Fprintln(stdout, "Local collaboration saved. Review the feedback above; no Job completion was recorded.")
 			} else {
@@ -377,6 +400,9 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 		}
 		if err := adapter.Close(); err != nil {
 			return report(stderr, fmt.Errorf("%s process did not close cleanly: %w", cliName, err))
+		}
+		if code := finish(); code != 0 {
+			return code
 		}
 		fmt.Fprintln(stdout, "Local Job conversation saved (not an authorized Job execution)")
 		return 0
@@ -407,6 +433,9 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 	if closeErr != nil {
 		return report(stderr, closeErr)
+	}
+	if code := finish(); code != 0 {
+		return code
 	}
 	return 0
 }

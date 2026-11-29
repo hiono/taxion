@@ -1934,6 +1934,58 @@ func TestDevProviderConversationRetainsInputOnProviderFailure(t *testing.T) {
 	}
 }
 
+func TestDevProviderRejectsUnresolvedAfterRestart(t *testing.T) {
+	if os.Getenv("TAXION_TEST_GUARD_CHILD") == "1" {
+		os.Exit(Run(context.Background(), []string{"dev", "provider", "run", "--provider", "opencode",
+			"--command", os.Getenv("TAXION_TEST_GUARD_PROVIDER"), "--working-directory", os.Getenv("TAXION_TEST_GUARD_WORK"),
+			"--store", os.Getenv("TAXION_TEST_GUARD_STORE"), "--job", os.Getenv("TAXION_TEST_GUARD_JOB"),
+			"--prompt", "synthetic retry"}, os.Stdout, os.Stderr, VersionInfo{}))
+	}
+	helper := fakeOpenCode(t)
+	work := t.TempDir()
+	path := filepath.Join(t.TempDir(), "jobs.sqlite")
+	var stdout, stderr bytes.Buffer
+	if code := Run(context.Background(), []string{"dev", "job", "create", "--store", path,
+		"--request", "synthetic request"}, &stdout, &stderr, VersionInfo{}); code != 0 {
+		t.Fatal(stderr.String())
+	}
+	jobID := strings.TrimPrefix(strings.Split(stdout.String(), "\n")[1], "ID: ")
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), []string{"dev", "provider", "run", "--provider", "opencode",
+		"--command", helper, "--working-directory", work, "--store", path, "--job", jobID,
+		"--prompt", "simulate provider failure"}, &stdout, &stderr, VersionInfo{}); code != 1 {
+		t.Fatalf("first run exit=%d, stderr=%q", code, &stderr)
+	}
+	marker := filepath.Join(work, "provider-restarted")
+	script := "#!/bin/sh\n: > '" + strings.ReplaceAll(marker, "'", "'\\''") + "'\nexit 1\n"
+	if err := os.WriteFile(helper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TAXION_TEST_GUARD_CHILD", "1")
+	t.Setenv("TAXION_TEST_GUARD_PROVIDER", helper)
+	t.Setenv("TAXION_TEST_GUARD_WORK", work)
+	t.Setenv("TAXION_TEST_GUARD_STORE", path)
+	t.Setenv("TAXION_TEST_GUARD_JOB", jobID)
+	child := exec.Command(os.Args[0], "-test.run=^TestDevProviderRejectsUnresolvedAfterRestart$")
+	output, err := child.CombinedOutput()
+	if err == nil || !strings.Contains(string(output), "previous local run is unresolved") {
+		t.Fatalf("retry error=%v, output=%q", err, output)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("provider restarted: %v", err)
+	}
+	database, err := store.Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	job, err := database.GetJob(context.Background(), jobID)
+	if err != nil || len(job.JobMessages) != 1 || job.JobMessages[0].Body != "simulate provider failure" {
+		t.Fatalf("saved conversation=%#v, error=%v", job.JobMessages, err)
+	}
+}
+
 func TestReportLocalErrorsPreservesCloseDiagnostic(t *testing.T) {
 	var stderr bytes.Buffer
 	if code := reportLocalErrors(&stderr, store.ErrNotFound, errors.New("ACP process exited unsuccessfully")); code != 1 ||
