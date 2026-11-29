@@ -68,6 +68,26 @@ func TestACPHelperProcess(t *testing.T) {
 		}
 		switch request.Method {
 		case "initialize":
+			if acpHelperSetting("no-form") == "1" {
+				var init struct {
+					ClientCapabilities map[string]json.RawMessage `json:"clientCapabilities"`
+				}
+				if json.Unmarshal(request.Params, &init) != nil || len(init.ClientCapabilities["elicitation"]) != 0 {
+					os.Exit(19)
+				}
+			}
+			if acpHelperSetting("form") != "" {
+				var init struct {
+					ClientCapabilities struct {
+						Elicitation struct {
+							Form json.RawMessage `json:"form"`
+						} `json:"elicitation"`
+					} `json:"clientCapabilities"`
+				}
+				if json.Unmarshal(request.Params, &init) != nil || string(init.ClientCapabilities.Elicitation.Form) != "{}" {
+					os.Exit(19)
+				}
+			}
 			if acpHelperSetting("flood-before-exit") == "1" {
 				for i := 0; i < 257; i++ {
 					write(map[string]any{"jsonrpc": "2.0", "method": "session/update",
@@ -140,6 +160,36 @@ func TestACPHelperProcess(t *testing.T) {
 				_ = writer.Flush()
 				return
 			}
+			if mode := acpHelperSetting("form"); mode != "" && (acpHelperSetting("form-on") == "" || acpHelperSetting("form-on") == promptText) {
+				sessionID := "fake-session"
+				if mode == "foreign" {
+					sessionID = "another-session"
+				}
+				formMode := "form"
+				if mode == "unsupported" {
+					formMode = "url"
+				}
+				write(map[string]any{"jsonrpc": "2.0", "id": 78, "method": "elicitation/create", "params": map[string]any{
+					"mode": formMode, "sessionId": sessionID, "message": "Which option?",
+					"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{"option": map[string]string{"type": "string"}}},
+				}})
+				if !scanner.Scan() {
+					os.Exit(0)
+				}
+				var reply struct {
+					ID     int          `json:"id"`
+					Result FormResponse `json:"result"`
+					Error  struct {
+						Code int `json:"code"`
+					} `json:"error"`
+				}
+				if json.Unmarshal(scanner.Bytes(), &reply) != nil || reply.ID != 78 ||
+					((mode == "unsupported" || mode == "invalid-schema") && reply.Error.Code != -32602) ||
+					(mode != "unsupported" && mode != "invalid-schema" && reply.Result.Action != mode) ||
+					(mode == "accept" && reply.Result.Content["option"] != "chosen") {
+					os.Exit(20)
+				}
+			}
 			if block := acpHelperSetting("block"); block != "" && promptText == block {
 				if signalPath := acpHelperSetting("signal"); signalPath != "" {
 					file, openErr := os.OpenFile(signalPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
@@ -172,6 +222,36 @@ func TestACPHelperProcess(t *testing.T) {
 			updates := 1
 			if configured := acpHelperSetting("updates"); configured != "" {
 				updates, _ = strconv.Atoi(configured)
+			}
+			if mode := acpHelperSetting("message-ids"); mode != "" {
+				for _, chunk := range []struct {
+					id   any
+					text string
+				}{{nil, "notice"}, {"first", "status"}, {"second", "QUES"}, {"second", "TION: ok"}} {
+					update := map[string]any{"sessionUpdate": "agent_message_chunk",
+						"content": map[string]string{"type": "text", "text": chunk.text}}
+					if chunk.id != nil {
+						update["messageId"] = chunk.id
+					}
+					write(map[string]any{"jsonrpc": "2.0", "method": "session/update",
+						"params": map[string]any{"sessionId": "fake-session", "update": update}})
+				}
+				if mode == "missing" || mode == "malformed" || mode == "gap" {
+					update := map[string]any{"sessionUpdate": "agent_message_chunk",
+						"content": map[string]string{"type": "text", "text": "tail"}}
+					if mode == "malformed" {
+						update["messageId"] = 123
+					}
+					write(map[string]any{"jsonrpc": "2.0", "method": "session/update",
+						"params": map[string]any{"sessionId": "fake-session", "update": update}})
+					if mode == "gap" {
+						write(map[string]any{"jsonrpc": "2.0", "method": "session/update",
+							"params": map[string]any{"sessionId": "fake-session", "update": map[string]any{
+								"sessionUpdate": "agent_message_chunk", "messageId": "second",
+								"content": map[string]string{"type": "text", "text": "QUESTION: quoted"},
+							}}})
+					}
+				}
 			}
 			for index := 0; index < updates; index++ {
 				update := map[string]any{
@@ -229,8 +309,9 @@ func TestACPHelperProcess(t *testing.T) {
 			// Cancellation is a notification and has no response.
 		}
 	}
-	if acpHelperSetting("delay-close") == "1" {
-		time.Sleep(5 * time.Second)
+	if delay := acpHelperSetting("delay-close"); delay != "" {
+		milliseconds, _ := strconv.Atoi(delay)
+		time.Sleep(time.Duration(milliseconds) * time.Millisecond)
 	}
 	if acpHelperSetting("exit-code") == "1" {
 		os.Exit(1)
@@ -261,7 +342,7 @@ func TestACPHelperEOFDoesNotWriteTestRunnerOutput(t *testing.T) {
 }
 
 func TestACPCloseConfirmsTerminatedProcess(t *testing.T) {
-	t.Setenv("TAXION_ACP_HELPER", "1;delay-close=1")
+	t.Setenv("TAXION_ACP_HELPER", "1;delay-close=15000")
 	adapter := newACPTestAdapter(t)
 	start, err := adapter.Start(context.Background(), newACPTestStartRequest("start", "role_close_timeout"), nil)
 	if err != nil {
@@ -285,11 +366,189 @@ func TestACPCloseConfirmsTerminatedProcess(t *testing.T) {
 	}
 }
 
+func TestACPCloseWaitsForSlowCleanExit(t *testing.T) {
+	t.Setenv("TAXION_ACP_HELPER", "1;delay-close=3000")
+	adapter := newACPTestAdapter(t)
+	if _, err := adapter.Start(context.Background(), newACPTestStartRequest("start", "role_slow_close"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.Close(); err != nil {
+		t.Fatalf("Close after slow clean exit: %v", err)
+	}
+}
+
+func TestACPResultPreservesConfirmedMessageBoundary(t *testing.T) {
+	for _, mode := range []string{"valid", "missing", "malformed", "gap"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("TAXION_ACP_HELPER", "1;updates=0;message-ids="+mode)
+			adapter := newACPTestAdapter(t)
+			defer adapter.Close()
+			start, err := adapter.Start(context.Background(), newACPTestStartRequest("start", "role_boundary"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := adapter.Result(context.Background(), ResultRequest{
+				OperationID: start.OperationID, SessionID: start.SessionID,
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "noticestatusQUESTION: ok"
+			offset := len("noticestatus")
+			if mode != "valid" {
+				want += "tail"
+				offset = 0
+			}
+			if mode == "gap" {
+				want += "QUESTION: quoted"
+			}
+			if result.Content != want || result.LastMessageStart != offset {
+				t.Fatalf("result content=%q boundary=%d; want %q / %d", result.Content, result.LastMessageStart, want, offset)
+			}
+		})
+	}
+}
+
+func TestACPFormRequest(t *testing.T) {
+	for _, mode := range []string{"accept", "decline", "cancel", "foreign", "unsupported", "invalid-schema"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("TAXION_ACP_HELPER", "1;form="+mode)
+			called := 0
+			adapter, err := NewACPAdapter(ACPConfig{
+				Command: os.Args[0], Args: []string{"-test.run=TestACPHelperProcess"},
+				WorkingDirectory: t.TempDir(), Identity: testIdentity(),
+				Environment: []string{"TAXION_ACP_HELPER"}, FormRoleExecutionID: "planner",
+				FormHandler: func(_ context.Context, request FormRequest) (FormResponse, error) {
+					called++
+					if request.Message != "Which option?" || !json.Valid(request.RequestedSchema) {
+						t.Fatalf("form = %#v", request)
+					}
+					if mode == "invalid-schema" {
+						return FormResponse{}, ErrACPInvalidForm
+					}
+					if mode == "accept" {
+						return FormResponse{Action: mode, Content: map[string]any{"option": "chosen"}}, nil
+					}
+					return FormResponse{Action: mode}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, startErr := adapter.Start(context.Background(), newACPTestStartRequest("start", "planner"), nil)
+			_ = adapter.Close()
+			if mode == "foreign" {
+				if startErr == nil || called != 0 {
+					t.Fatalf("foreign form: start=%v called=%d", startErr, called)
+				}
+			} else if mode == "unsupported" {
+				if startErr != nil || called != 0 {
+					t.Fatalf("unsupported form: start=%v called=%d", startErr, called)
+				}
+			} else if mode == "invalid-schema" {
+				if startErr != nil || called != 1 {
+					t.Fatalf("invalid schema: start=%v called=%d", startErr, called)
+				}
+			} else if startErr != nil || called != 1 {
+				t.Fatalf("start=%v called=%d", startErr, called)
+			}
+		})
+	}
+}
+
+func TestACPFormCapabilityIsLimitedToSelectedRole(t *testing.T) {
+	t.Setenv("TAXION_ACP_HELPER", "1;no-form=1")
+	adapter, err := NewACPAdapter(ACPConfig{
+		Command: os.Args[0], Args: []string{"-test.run=TestACPHelperProcess"},
+		WorkingDirectory: t.TempDir(), Identity: testIdentity(),
+		Environment: []string{"TAXION_ACP_HELPER"}, FormRoleExecutionID: "planner",
+		FormHandler: func(context.Context, FormRequest) (FormResponse, error) {
+			t.Error("form handler called for another role")
+			return FormResponse{Action: "cancel"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adapter.Close()
+	if _, err := adapter.Start(context.Background(), newACPTestStartRequest("start", "reviewer"), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestACPFormHonorsTurnDeadline(t *testing.T) {
+	t.Setenv("TAXION_ACP_HELPER", "1;form=accept")
+	adapter, err := NewACPAdapter(ACPConfig{
+		Command: os.Args[0], Args: []string{"-test.run=TestACPHelperProcess"},
+		WorkingDirectory: t.TempDir(), Identity: testIdentity(),
+		Environment: []string{"TAXION_ACP_HELPER"}, FormRoleExecutionID: "planner",
+		FormHandler: func(ctx context.Context, _ FormRequest) (FormResponse, error) {
+			<-ctx.Done()
+			return FormResponse{}, ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := newACPTestStartRequest("start", "planner")
+	request.Deadline = time.Now().Add(250 * time.Millisecond)
+	started := time.Now()
+	_, err = adapter.Start(context.Background(), request, nil)
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > 3*time.Second {
+		t.Fatalf("Start = %v after %v", err, time.Since(started))
+	}
+	_ = adapter.Close()
+}
+
+func TestACPCloseCancelsPendingForm(t *testing.T) {
+	t.Setenv("TAXION_ACP_HELPER", "1;form=accept;form-on=continue")
+	asked := make(chan struct{})
+	adapter, err := NewACPAdapter(ACPConfig{
+		Command: os.Args[0], Args: []string{"-test.run=TestACPHelperProcess"},
+		WorkingDirectory: t.TempDir(), Identity: testIdentity(),
+		Environment: []string{"TAXION_ACP_HELPER"}, FormRoleExecutionID: "planner",
+		FormHandler: func(ctx context.Context, _ FormRequest) (FormResponse, error) {
+			close(asked)
+			<-ctx.Done()
+			return FormResponse{}, ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := adapter.Start(context.Background(), newACPTestStartRequest("start", "planner"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := adapter.Send(context.Background(), TurnRequest{
+			OperationID: "next", TurnID: "next_turn", SessionID: start.SessionID,
+			Prompt: "continue", PromptSHA256: sha256Hex("continue"), Deadline: time.Now().Add(time.Minute),
+		}, nil)
+		done <- err
+	}()
+	select {
+	case <-asked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("form was not requested")
+	}
+	_ = adapter.Close()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("interrupted form was reported successful")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("turn remained blocked after Close")
+	}
+}
+
 func TestACPProcessExitUnblocksFullUpdateQueue(t *testing.T) {
 	t.Setenv("TAXION_ACP_HELPER", "1;flood-before-exit=1")
 	adapter := newACPTestAdapter(t)
 	defer adapter.Close()
-	process, err := adapter.startProcess()
+	process, err := adapter.startProcess(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

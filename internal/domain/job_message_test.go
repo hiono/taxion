@@ -109,3 +109,22 @@ func TestJobMessageRejectsForgedActorsAndInvalidReplies(t *testing.T) {
 		t.Fatalf("Job.Validate with forwarded conversation: %v", err)
 	}
 }
+
+func TestNewJobMessageRejectsInvalidInputs(t *testing.T) {
+	job, planner := jobWithPlannerForMessageTest(t)
+	valid := JobMessageRequest{
+		Sender:    ActorRef{Kind: ActorPlanner, ID: planner.ID},
+		Recipient: ActorRef{Kind: ActorHuman, ID: job.IntakeProvenance.PrincipalID},
+		Body:      "message",
+	}
+	for _, invalid := range []JobMessageRequest{
+		{Sender: valid.Sender, Recipient: ActorRef{Kind: ActorHuman, ID: "human_forged"}, Body: valid.Body},
+		{Sender: valid.Sender, Recipient: valid.Sender, Body: valid.Body},
+		{Sender: valid.Sender, Recipient: valid.Recipient, Body: " \n"},
+		{Sender: valid.Sender, Recipient: valid.Recipient, Body: string([]byte{0xff})},
+	} {
+		if _, err := NewJobMessage(job, "cmd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", invalid, job.UpdatedAt.Add(time.Second)); err == nil {
+			t.Fatalf("accepted invalid request: %#v", invalid)
+		}
+	}
+}

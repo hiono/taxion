@@ -368,13 +368,14 @@ func (r TurnRequest) Validate() error {
 }
 
 type TurnResult struct {
-	OperationID    string
-	TurnID         string
-	SessionID      string
-	ReceiptID      string
-	Status         string
-	Output         string
-	EvidenceSHA256 string
+	OperationID      string
+	TurnID           string
+	SessionID        string
+	ReceiptID        string
+	Status           string
+	Output           string
+	LastMessageStart int
+	EvidenceSHA256   string
 }
 
 type StopRequest struct {
@@ -496,13 +497,14 @@ func (r ResultRequest) Validate() error {
 }
 
 type Result struct {
-	OperationID    string
-	SessionID      string
-	TurnID         string
-	Content        string
-	ResultSHA256   string
-	Final          bool
-	EvidenceSHA256 string
+	OperationID      string
+	SessionID        string
+	TurnID           string
+	Content          string
+	LastMessageStart int
+	ResultSHA256     string
+	Final            bool
+	EvidenceSHA256   string
 }
 
 type ReplayEventsRequest struct {

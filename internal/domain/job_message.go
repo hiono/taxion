@@ -60,18 +60,6 @@ func NewJobMessage(job Job, commandID string, request JobMessageRequest, now tim
 	if !validCommandID(commandID) || now.IsZero() || now.Before(job.UpdatedAt) {
 		return JobMessage{}, errors.New("JobMessage command identity or timestamp is invalid")
 	}
-	if err := request.Sender.Validate(job); err != nil {
-		return JobMessage{}, fmt.Errorf("invalid JobMessage sender: %w", err)
-	}
-	if err := request.Recipient.Validate(job); err != nil {
-		return JobMessage{}, fmt.Errorf("invalid JobMessage recipient: %w", err)
-	}
-	if request.Sender == request.Recipient {
-		return JobMessage{}, errors.New("JobMessage sender and recipient must differ")
-	}
-	if !utf8.ValidString(request.Body) || strings.TrimSpace(request.Body) == "" || len(request.Body) > maxJobMessageBodyBytes {
-		return JobMessage{}, errors.New("JobMessage body must be non-empty valid UTF-8 within the size limit")
-	}
 	message := JobMessage{
 		ID: JobMessageID(commandID), CommandID: commandID, JobID: job.ID,
 		Sender: request.Sender, Recipient: request.Recipient,
@@ -91,10 +79,10 @@ func (m JobMessage) Validate(job Job) error {
 		return errors.New("JobMessage identity or metadata is invalid")
 	}
 	if err := m.Sender.Validate(job); err != nil {
-		return fmt.Errorf("invalid sender: %w", err)
+		return fmt.Errorf("invalid JobMessage sender: %w", err)
 	}
 	if err := m.Recipient.Validate(job); err != nil {
-		return fmt.Errorf("invalid recipient: %w", err)
+		return fmt.Errorf("invalid JobMessage recipient: %w", err)
 	}
 	if m.Sender == m.Recipient {
 		return errors.New("JobMessage sender and recipient must differ")
@@ -109,7 +97,7 @@ func (m JobMessage) Validate(job Job) error {
 		}
 	}
 	if !utf8.ValidString(m.Body) || strings.TrimSpace(m.Body) == "" || len(m.Body) > maxJobMessageBodyBytes {
-		return errors.New("JobMessage body is invalid")
+		return errors.New("JobMessage body must be non-empty valid UTF-8 within the size limit")
 	}
 	if m.ReplyToMessageID != "" {
 		repliedTo, found := jobMessageByID(job, m.ReplyToMessageID)
