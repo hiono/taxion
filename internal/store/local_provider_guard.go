@@ -58,10 +58,12 @@ func (s *Store) ClaimLocalProviderRun(ctx context.Context, jobID string, expecte
 }
 
 // CompleteLocalProviderRun only releases the matching claim after a clean run.
-func (s *Store) CompleteLocalProviderRun(ctx context.Context, jobID, runID string) error {
+func (s *Store) CompleteLocalProviderRun(ctx context.Context, jobID, runID string, revision uint64) error {
 	result, err := s.db.ExecContext(ctx, `UPDATE local_provider_guard
-		SET completed_revision = (SELECT revision FROM job_aggregates WHERE job_id = ?)
-		WHERE job_id = ? AND run_id = ? AND completed_revision IS NULL`, jobID, jobID, runID)
+		SET completed_revision = ?
+		WHERE job_id = ? AND run_id = ? AND completed_revision IS NULL
+		AND EXISTS (SELECT 1 FROM job_aggregates WHERE job_id = ? AND revision = ?)`,
+		revision, jobID, runID, jobID, revision)
 	if err != nil {
 		return fmt.Errorf("complete local Provider run: %w", err)
 	}

@@ -39,7 +39,7 @@ func TestLocalProviderGuardAcrossStores(t *testing.T) {
 		(errs[1] == nil && errors.Is(errs[0], ErrLocalProviderUnresolved))) {
 		t.Fatalf("concurrent claims = %v", errs)
 	}
-	if err := second.CompleteLocalProviderRun(ctx, job.ID, "wrong"); !errors.Is(err, ErrLocalProviderUnresolved) {
+	if err := second.CompleteLocalProviderRun(ctx, job.ID, "wrong", job.Revision); !errors.Is(err, ErrLocalProviderUnresolved) {
 		t.Fatalf("wrong completion = %v", err)
 	}
 	if err := second.ClaimLocalProviderRun(ctx, job.ID, job.Revision, "retry"); !errors.Is(err, ErrLocalProviderUnresolved) {
@@ -50,7 +50,7 @@ func TestLocalProviderGuardAcrossStores(t *testing.T) {
 		WHEN NEW.completed_revision IS NOT NULL BEGIN SELECT RAISE(ABORT, 'injected failure'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if err := first.CompleteLocalProviderRun(ctx, job.ID, winner); err == nil {
+	if err := first.CompleteLocalProviderRun(ctx, job.ID, winner, job.Revision); err == nil {
 		t.Fatal("completion unexpectedly succeeded")
 	}
 	if err := second.ClaimLocalProviderRun(ctx, job.ID, job.Revision, "retry"); !errors.Is(err, ErrLocalProviderUnresolved) {
@@ -59,11 +59,51 @@ func TestLocalProviderGuardAcrossStores(t *testing.T) {
 	if _, err := first.db.ExecContext(ctx, "DROP TRIGGER fail_local_completion"); err != nil {
 		t.Fatal(err)
 	}
-	if err := first.CompleteLocalProviderRun(ctx, job.ID, winner); err != nil {
+	if err := first.CompleteLocalProviderRun(ctx, job.ID, winner, job.Revision); err != nil {
 		t.Fatal(err)
 	}
 	if err := second.ClaimLocalProviderRun(ctx, job.ID, job.Revision, "next"); err != nil {
 		t.Fatalf("claim after completion: %v", err)
+	}
+}
+
+func TestLocalProviderGuardDoesNotCompleteConcurrentHistory(t *testing.T) {
+	ctx := context.Background()
+	first, path := newTestStore(t)
+	job := newTestJob(t, "job_local_concurrent", "synthetic request")
+	if _, err := first.CreateLocalDraftJob(ctx, job, "cmd_create_concurrent"); err != nil {
+		t.Fatal(err)
+	}
+	second, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if err := first.ClaimLocalProviderRun(ctx, job.ID, job.Revision, "run"); err != nil {
+		t.Fatal(err)
+	}
+	request := domain.JobMessageRequest{
+		Sender:    domain.ActorRef{Kind: domain.ActorController, ID: domain.ControllerActorID},
+		Recipient: domain.ActorRef{Kind: domain.ActorOrchestrator, ID: domain.OrchestratorActorID},
+		Body:      "synthetic result",
+	}
+	receipt, _, err := first.AddJobMessage(ctx, job.ID, job.Revision, "cmd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Body = "concurrent untracked history"
+	if _, _, err := second.AddJobMessage(ctx, job.ID, receipt.Revision, "cmd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", request); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.CompleteLocalProviderRun(ctx, job.ID, "run", receipt.Revision); !errors.Is(err, ErrLocalProviderUnresolved) {
+		t.Fatalf("completion with concurrent history = %v; want unresolved", err)
+	}
+	current, err := second.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := second.ClaimLocalProviderRun(ctx, job.ID, current.Revision, "retry"); !errors.Is(err, ErrLocalProviderUnresolved) {
+		t.Fatalf("concurrent history accepted for a new run: %v", err)
 	}
 }
 

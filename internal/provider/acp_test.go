@@ -338,6 +338,41 @@ func TestACPAdapterReportsUnsuccessfulProcessExit(t *testing.T) {
 	}
 }
 
+func TestACPAdapterCloseRetainsReaderFailureAfterCleanExit(t *testing.T) {
+	adapter := newACPTestAdapter(t)
+	process := newACPProcess(nil, nil)
+	process.readerStarted.Store(true)
+	process.read(strings.NewReader("invalid JSON\n"))
+
+	command := exec.Command(os.Args[0], "-test.run=^TestACPHelperProcess$")
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	process.cmd = command
+	if err := adapter.trackProcess(process); err != nil {
+		t.Fatal(err)
+	}
+	process.wait(io.NopCloser(strings.NewReader("")), func() {})
+	deadline := time.Now().Add(time.Second)
+	for {
+		adapter.mu.Lock()
+		remaining := len(adapter.processes)
+		adapter.mu.Unlock()
+		if remaining == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("process tracker did not drain")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for i := 0; i < 2; i++ {
+		if err := adapter.Close(); err == nil || !strings.Contains(err.Error(), "invalid ACP JSON-RPC message") {
+			t.Fatalf("Close #%d = %v; want reader failure", i+1, err)
+		}
+	}
+}
+
 func TestACPWaitWithoutProcessStateIsUnconfirmed(t *testing.T) {
 	command := exec.Command(os.Args[0], "-test.run=^TestACPHelperProcess$")
 	if err := command.Start(); err != nil {

@@ -184,6 +184,7 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	var database *store.Store
 	var runID string
 	var textDir string
+	var lastRevision uint64
 	if *localJobID != "" || product {
 		dbPath, err := resolveStorePath(*storePath)
 		if err != nil {
@@ -256,6 +257,7 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 		if err != nil {
 			return report(stderr, err)
 		}
+		lastRevision = question.MessageReceipt.Revision
 		job, err = database.GetJob(ctx, job.ID)
 		if err != nil {
 			return report(stderr, err)
@@ -330,7 +332,7 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 	finish := func() int {
 		if database != nil {
-			if err := database.CompleteLocalProviderRun(ctx, jobID, runID); err != nil {
+			if err := database.CompleteLocalProviderRun(ctx, jobID, runID, lastRevision); err != nil {
 				return report(stderr, err)
 			}
 		}
@@ -363,6 +365,7 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 			})
 			if err == nil {
 				replyToID = outcome.Message.ID
+				lastRevision = outcome.MessageReceipt.Revision
 				fmt.Fprintf(stdout, "%s\n%s\n\n", label, body)
 			}
 			return err
@@ -426,12 +429,16 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	if communication != nil {
 		commandID, err := domain.NewID("cmd")
 		if err == nil {
-			_, err = communication.SendFromOrchestrator(ctx, controller.SystemMessageRequest{
+			var outcome controller.CommunicationOutcome
+			outcome, err = communication.SendFromOrchestrator(ctx, controller.SystemMessageRequest{
 				JobID: jobID, CommandID: commandID,
 				Recipient:        domain.ActorRef{Kind: domain.ActorController, ID: domain.ControllerActorID},
 				ReplyToMessageID: question.Message.ID,
 				Body:             result.Content,
 			})
+			if err == nil {
+				lastRevision = outcome.MessageReceipt.Revision
+			}
 		}
 		saveErr = err
 	}
@@ -592,7 +599,7 @@ func normalizeLocalReviewSourcePaths(paths []string) ([]string, error) {
 			return nil, fmt.Errorf("review source must be a relative path inside the working directory: %q", source)
 		}
 		clean := filepath.Clean(source)
-		if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		if clean == "." {
 			return nil, fmt.Errorf("invalid review source path %q", source)
 		}
 		clean = filepath.ToSlash(clean)
@@ -633,7 +640,7 @@ func captureLocalReviewEvidence(ctx context.Context, directory string, sources [
 	}
 	defer root.Close()
 	var evidence strings.Builder
-	sourceBytes, allAvailable := 0, true
+	allAvailable := true
 	appendUnavailable := func(source, reason string) error {
 		notice := fmt.Sprintf("Source unavailable: %s (%s)\n\n", source, reason)
 		if evidence.Len()+len(notice) > maxLocalReviewEvidenceBytes {
@@ -666,10 +673,6 @@ func captureLocalReviewEvidence(ctx context.Context, directory string, sources [
 		}
 		if !utf8.Valid(file.data) || strings.ContainsRune(string(file.data), '\x00') {
 			return "", false, fmt.Errorf("review source %q is not bounded text", source)
-		}
-		sourceBytes += len(file.data)
-		if sourceBytes > maxLocalReviewEvidenceBytes {
-			return "", false, errors.New("Reviewer source evidence exceeds the input size limit")
 		}
 		fmt.Fprintf(&evidence, "Source: %s (SHA-256 %s)\n", source, sha256Hex(string(file.data)))
 		for line, text := range strings.Split(string(file.data), "\n") {

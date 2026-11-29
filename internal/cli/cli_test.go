@@ -2129,6 +2129,41 @@ func TestDevProviderConversationRetainsInputOnProviderFailure(t *testing.T) {
 	}
 }
 
+func TestDevProviderKeepsJobUnresolvedAfterTrailingProtocolError(t *testing.T) {
+	helper := fakeOpenCode(t)
+	work := t.TempDir()
+	if err := os.WriteFile(filepath.Join(work, "invalid-on-close"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "jobs.sqlite")
+	var stdout, stderr bytes.Buffer
+	if code := Run(context.Background(), []string{"dev", "job", "create", "--store", path,
+		"--request", "synthetic request"}, &stdout, &stderr, VersionInfo{}); code != 0 {
+		t.Fatalf("create exit=%d, stderr=%q", code, stderr.String())
+	}
+	jobID := strings.TrimPrefix(strings.Split(stdout.String(), "\n")[1], "ID: ")
+	args := []string{"dev", "provider", "run", "--provider", "opencode", "--command", helper,
+		"--working-directory", work, "--store", path, "--job", jobID, "--prompt", "synthetic request"}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), args, &stdout, &stderr, VersionInfo{}); code != 1 ||
+		!strings.Contains(stdout.String(), "hello from ACP") || !strings.Contains(stderr.String(), "invalid ACP JSON-RPC message") {
+		t.Fatalf("run exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if err := os.Remove(filepath.Join(work, "prompt-reached")); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(context.Background(), args, &stdout, &stderr, VersionInfo{}); code != 1 ||
+		!strings.Contains(stderr.String(), "previous local run is unresolved") {
+		t.Fatalf("retry exit=%d, stderr=%q", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(work, "prompt-reached")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Provider was restarted: %v", err)
+	}
+}
+
 func TestDevProviderRejectsUnresolvedAfterRestart(t *testing.T) {
 	if os.Getenv("TAXION_TEST_GUARD_CHILD") == "1" {
 		os.Exit(Run(context.Background(), []string{"dev", "provider", "run", "--provider", "opencode",
@@ -2209,6 +2244,7 @@ func TestDevProviderACPHelper(t *testing.T) {
 	productCycle := false
 	sessionCount := 0
 	sessionID := ""
+	prompted := make(map[string]bool)
 	checkReviewConsultation := func(prompt string) bool {
 		if _, err := os.Stat("require-review-consult"); err != nil {
 			return true
@@ -2252,6 +2288,8 @@ func TestDevProviderACPHelper(t *testing.T) {
 				}}})
 		case "session/prompt":
 			sessionID = request.Params.SessionID
+			alreadyPrompted := prompted[sessionID]
+			prompted[sessionID] = true
 			if err := os.WriteFile("prompt-reached", nil, 0600); err != nil {
 				os.Exit(1)
 			}
@@ -2377,7 +2415,7 @@ func TestDevProviderACPHelper(t *testing.T) {
 					response = "revision"
 				} else if strings.Contains(prompt, "Act as an independent reviewer in a fresh session.") {
 					reviewerSessionID, err := os.ReadFile(os.Getenv("TAXION_TEST_REVIEW_SESSION_FILE"))
-					if err != nil || strings.TrimSpace(string(reviewerSessionID)) == sessionID {
+					if err != nil || alreadyPrompted || strings.TrimSpace(string(reviewerSessionID)) == sessionID {
 						os.Exit(1)
 					}
 					if !checkReviewConsultation(prompt) {
@@ -2423,18 +2461,6 @@ func TestDevProviderACPHelper(t *testing.T) {
 						os.Exit(1)
 					}
 					if productCycle && (!strings.Contains(prompt, "Workspace changes:") || !strings.Contains(prompt, "+revised output")) {
-						os.Exit(1)
-					}
-					response = "review complete"
-				} else if strings.Contains(prompt, "Re-review the coder's revised work") {
-					if workflowRole != "reviewer" || !strings.Contains(prompt, "Coder revision:\nrevision") {
-						os.Exit(1)
-					}
-					if _, err := os.Stat("require-workspace-diff"); err == nil &&
-						(!strings.Contains(prompt, "Workspace changes:") || !strings.Contains(prompt, "+coder output")) {
-						os.Exit(1)
-					}
-					if productCycle && (!strings.Contains(prompt, "Workspace changes:") || !strings.Contains(prompt, "+coder output")) {
 						os.Exit(1)
 					}
 					response = "review complete"
@@ -2539,6 +2565,9 @@ func TestDevProviderACPHelper(t *testing.T) {
 	}
 	if _, err := os.Stat("close-exit-fail"); err == nil {
 		os.Exit(1)
+	}
+	if _, err := os.Stat("invalid-on-close"); err == nil {
+		fmt.Fprintln(os.Stdout, "invalid JSON")
 	}
 	os.Exit(0)
 }

@@ -30,6 +30,8 @@ var errACPWriteNotDispatched = errors.New("ACP request was cancelled before disp
 var errACPProcessFailed = errors.New("ACP process exited unsuccessfully")
 var errACPProcessTerminated = errors.New("ACP process was interrupted; operation outcome may be unknown")
 var errACPOutputUnconfirmed = errors.New("ACP stdout did not finish draining after process exit")
+var errACPStdoutClosed = errors.New("ACP stdout closed")
+var errACPTransportFailed = errors.New("ACP transport failed")
 
 const maxACPQueuedUpdateBytes = 8 * 1024 * 1024
 
@@ -54,27 +56,25 @@ var allowedACPEnvironment = map[string]struct{}{
 }
 
 type ACPAdapter struct {
-	config                   ACPConfig
-	mu                       sync.Mutex
-	closed                   bool
-	closeDone                chan struct{}
-	closeErr                 error
-	processFailed            bool
-	processTerminated        bool
-	processOutputUnconfirmed bool
-	byRole                   map[string]*acpSession
-	byID                     map[string]*acpSession
-	detached                 map[string]*acpSession
-	byOp                     map[string]StartResult
-	retiredOps               map[string]struct{}
-	startingRole             map[string]*acpStartReservation
-	startingOp               map[string]*acpStartReservation
-	processes                map[*acpProcess]struct{}
-	resultCache              map[string]acpResultCacheEntry
-	resultCacheBytes         int64
-	resultCacheLimit         int64
-	resultCacheEntryLimit    int
-	resultRetention          time.Duration
+	config                ACPConfig
+	mu                    sync.Mutex
+	closed                bool
+	closeDone             chan struct{}
+	closeErr              error
+	processErr            error
+	byRole                map[string]*acpSession
+	byID                  map[string]*acpSession
+	detached              map[string]*acpSession
+	byOp                  map[string]StartResult
+	retiredOps            map[string]struct{}
+	startingRole          map[string]*acpStartReservation
+	startingOp            map[string]*acpStartReservation
+	processes             map[*acpProcess]struct{}
+	resultCache           map[string]acpResultCacheEntry
+	resultCacheBytes      int64
+	resultCacheLimit      int64
+	resultCacheEntryLimit int
+	resultRetention       time.Duration
 }
 
 type acpResultCacheEntry struct {
@@ -509,15 +509,7 @@ func (a *ACPAdapter) trackProcess(process *acpProcess) error {
 		}
 		process.releaseTransportBuffers()
 		a.mu.Lock()
-		if errors.Is(process.exitErr, errACPProcessFailed) {
-			a.processFailed = true
-		}
-		if errors.Is(process.exitErr, errACPProcessTerminated) {
-			a.processTerminated = true
-		}
-		if errors.Is(process.exitErr, errACPOutputUnconfirmed) {
-			a.processOutputUnconfirmed = true
-		}
+		a.processErr = joinACPProcessErrors(a.processErr, process.exitErr)
 		delete(a.processes, process)
 		for _, session := range sessions {
 			if a.byID[session.sessionID] == session {
@@ -944,18 +936,9 @@ func (a *ACPAdapter) Close() error {
 			a.closeErr = nil
 			err = nil
 		}
-		failed, terminated, outputUnconfirmed := a.processFailed, a.processTerminated, a.processOutputUnconfirmed
+		processErr := a.processErr
 		a.mu.Unlock()
-		if failed && !errors.Is(err, errACPProcessFailed) {
-			err = errors.Join(err, errACPProcessFailed)
-		}
-		if terminated && !errors.Is(err, errACPProcessTerminated) {
-			err = errors.Join(err, errACPProcessTerminated)
-		}
-		if outputUnconfirmed && !errors.Is(err, errACPOutputUnconfirmed) {
-			err = errors.Join(err, errACPOutputUnconfirmed)
-		}
-		return err
+		return joinACPProcessErrors(err, processErr)
 	}
 	a.closed = true
 	a.closeDone = make(chan struct{})
@@ -1021,19 +1004,20 @@ func (a *ACPAdapter) Close() error {
 	closeProcesses(lateProcesses)
 
 	a.mu.Lock()
-	if a.processFailed && !errors.Is(joined, errACPProcessFailed) {
-		joined = errors.Join(joined, errACPProcessFailed)
-	}
-	if a.processTerminated && !errors.Is(joined, errACPProcessTerminated) {
-		joined = errors.Join(joined, errACPProcessTerminated)
-	}
-	if a.processOutputUnconfirmed && !errors.Is(joined, errACPOutputUnconfirmed) {
-		joined = errors.Join(joined, errACPOutputUnconfirmed)
-	}
+	joined = joinACPProcessErrors(joined, a.processErr)
 	a.closeErr = joined
 	close(closeDone)
 	a.mu.Unlock()
 	return joined
+}
+
+func joinACPProcessErrors(current, incoming error) error {
+	for _, kind := range [...]error{errACPProcessFailed, errACPProcessTerminated, errACPOutputUnconfirmed, errACPTransportFailed} {
+		if errors.Is(incoming, kind) && !errors.Is(current, kind) {
+			return errors.Join(current, incoming)
+		}
+	}
+	return current
 }
 
 func (a *ACPAdapter) startProcess() (*acpProcess, error) {
@@ -1148,6 +1132,9 @@ func (p *acpProcess) wait(stdoutRead io.ReadCloser, cleanupHome func()) {
 		}
 	}
 	_ = stdoutRead.Close()
+	if err := p.failure(); err != nil && !errors.Is(err, errACPStdoutClosed) {
+		p.exitErr = errors.Join(p.exitErr, fmt.Errorf("%w: %v", errACPTransportFailed, err))
+	}
 	cleanupHome()
 	close(p.done)
 }
@@ -1279,7 +1266,7 @@ func (p *acpProcess) read(stdout io.Reader) {
 		return
 	}
 	if !p.closing.Load() {
-		p.fail(errors.New("ACP stdout closed"))
+		p.fail(errACPStdoutClosed)
 	}
 }
 
