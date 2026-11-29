@@ -22,6 +22,7 @@ archives:
     ids:
       - taxion
     files:
+      - LICENSE
       - README.md
       - docs/*.md
       - docs/**/*.md
