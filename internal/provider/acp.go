@@ -688,6 +688,7 @@ func (a *ACPAdapter) send(ctx context.Context, session *acpSession, request Turn
 	var output strings.Builder
 	var lastMessageID string
 	var lastMessageStart int
+	var textStopped bool
 	var childSessionSeen atomic.Bool
 	onUpdate := func(raw json.RawMessage) error {
 		var incoming acpMessage
@@ -781,7 +782,7 @@ func (a *ACPAdapter) send(ctx context.Context, session *acpSession, request Turn
 			lastMessageStart = 0
 		}
 		output.WriteString(chunk)
-		if a.config.TextHandler != nil && !childSession {
+		if a.config.TextHandler != nil && !childSession && !textStopped {
 			handler := a.config.TextHandler
 			written := make(chan struct{})
 			// One write is in flight; a stalled sink must not retain the provider turn.
@@ -794,7 +795,8 @@ func (a *ACPAdapter) send(ctx context.Context, session *acpSession, request Turn
 			case <-operationCtx.Done():
 				return operationCtx.Err()
 			case <-session.process.stop:
-				return errors.New("ACP transport closed")
+				// EOF can follow an already-buffered final reply; stop only the observer.
+				textStopped = true
 			}
 		}
 		return nil

@@ -1802,6 +1802,9 @@ func TestACPAdapterAcceptsFinalResponseBeforePeerEOF(t *testing.T) {
 	t.Setenv("TAXION_ACP_HELPER", "1;exit=exit")
 	adapter := newACPTestAdapter(t)
 	defer adapter.Close()
+	release := make(chan struct{})
+	defer close(release)
+	adapter.config.TextHandler = func(string) { <-release }
 	request := newACPTestStartRequest("exit", "role_execution_1")
 	started, err := adapter.Start(context.Background(), request, nil)
 	if err != nil {
