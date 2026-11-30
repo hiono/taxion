@@ -53,6 +53,8 @@ type ACPConfig struct {
 	AllowToolRequests   bool
 	FormRoleExecutionID string
 	FormHandler         func(context.Context, FormRequest) (FormResponse, error)
+	// TextHandler observes assistant text during a Turn, not evidence of completion.
+	TextHandler func(string)
 	// Environment lists additional non-secret host variables passed with an explicit alternate home.
 	// The default profile inherits the normal host environment.
 	Environment []string
@@ -756,7 +758,8 @@ func (a *ACPAdapter) send(ctx context.Context, session *acpSession, request Turn
 		if notification.Method != "session/update" || notification.Params.SessionID != session.peerSessionID {
 			return errors.New("ACP session update belongs to another Session")
 		}
-		if _, found := notification.Params.Update.Meta["opencode/child-session"]; found {
+		_, childSession := notification.Params.Update.Meta["opencode/child-session"]
+		if childSession {
 			childSessionSeen.Store(true)
 		}
 		if notification.Params.Update.SessionUpdate != "agent_message_chunk" ||
@@ -778,6 +781,9 @@ func (a *ACPAdapter) send(ctx context.Context, session *acpSession, request Turn
 			lastMessageStart = 0
 		}
 		output.WriteString(chunk)
+		if a.config.TextHandler != nil && !childSession {
+			a.config.TextHandler(chunk)
+		}
 		return nil
 	}
 	response, err := session.process.callForSession(operationCtx, session, "session/prompt", map[string]any{

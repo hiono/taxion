@@ -883,6 +883,8 @@ func testACPChildSession(t *testing.T, update string) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	var streamed strings.Builder
+	adapter.config.TextHandler = func(text string) { streamed.WriteString(text) }
 	prompt := "continue"
 	_, err = adapter.Send(context.Background(), TurnRequest{
 		OperationID: "operation_turn_child", TurnID: "turn_child", SessionID: started.SessionID,
@@ -891,6 +893,9 @@ func testACPChildSession(t *testing.T, update string) {
 	var operationErr *OperationError
 	if !errors.As(err, &operationErr) || operationErr.Class != FailureAmbiguous || operationErr.Code != OperationCodeUnknown {
 		t.Fatalf("Send error = %v, want ambiguous unknown for child-session output", err)
+	}
+	if update == "text" && streamed.Len() != 0 {
+		t.Fatalf("child-session text was streamed as root output: %q", streamed.String())
 	}
 }
 
@@ -1459,13 +1464,40 @@ func TestACPAdapterInvalidatesSessionAfterCancelledPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	updates := make(chan string, 1)
+	adapter.config.TextHandler = func(text string) { updates <- text }
 	prompt := "block"
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err = adapter.Send(ctx, TurnRequest{
-		OperationID: "operation_turn_cancel", TurnID: "turn_cancel", SessionID: start.SessionID,
-		PromptSHA256: sha256Hex(prompt), Prompt: prompt, Deadline: time.Now().Add(time.Second),
-	}, nil)
+	done := make(chan error, 1)
+	go func() {
+		_, err := adapter.Send(ctx, TurnRequest{
+			OperationID: "operation_turn_cancel", TurnID: "turn_cancel", SessionID: start.SessionID,
+			PromptSHA256: sha256Hex(prompt), Prompt: prompt, Deadline: time.Now().Add(5 * time.Second),
+		}, nil)
+		done <- err
+	}()
+	select {
+	case text := <-updates:
+		if text != "partial" {
+			t.Fatalf("streamed text = %q, want partial", text)
+		}
+	case err := <-done:
+		t.Fatalf("Send ended before streaming partial output: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("partial output was not streamed while the prompt was pending")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("partial output incorrectly completed Send: %v", err)
+	default:
+	}
+	cancel()
+	select {
+	case err = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Send did not return after cancellation")
+	}
 	var operationErr *OperationError
 	if !errors.As(err, &operationErr) || operationErr.Class != FailureAmbiguous {
 		t.Fatalf("cancelled Send error = %v, want ambiguous outcome", err)

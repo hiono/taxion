@@ -12,6 +12,8 @@ taxion run --request "依頼内容" --working-directory /path/to/work --allow-co
 
 Plannerの計画、Coderの作業、Reviewerの指摘、Coderの修正、再レビューを順に実行し、会話をローカルJobに保存します。表示されたJob IDは `taxion job show <job-id>` で参照できます。`--store` で保存先、`--timeout` で実行期限を変更できます。
 
+Providerの応答テキストはTurn完了を待たずstderrへ中継します。既存terminalや親CLIのbackground shell出力で進行中の会話を確認できます（Copilot CLIの`/tasks`はlive shell出力を表示します）。Taxion独自の子agent窓は作りません。部分テキストは完了・成功の証拠ではなく、保存された最終会話と実際の成果を別途確認してください。Provider内部の子sessionを親CLIのnative子agent一覧へ登録する機能や、思考・全toolイベントの中継は含みません。
+
 `--pause-after-coder` はCoderの正常な応答後、レビュー前に会話と取得可能な差分を保存して終了します。終了時の案内と子プロセスの停止、実際の変更を確認した後、同じ保存先と作業ディレクトリで続行できます。
 
 ```sh

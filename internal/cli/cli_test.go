@@ -1152,6 +1152,7 @@ func TestRunCollaboratesAndSavesLocalJob(t *testing.T) {
 			code := Run(context.Background(), args, &stdout, &stderr, VersionInfo{})
 			if code != 0 || !strings.Contains(stdout.String(), "Reviewer re-review:\n"+localReviewEvidenceNotice) ||
 				!strings.Contains(stdout.String(), "review complete") ||
+				!strings.Contains(stderr.String(), "review complete") ||
 				!strings.Contains(stdout.String(), "Local collaboration saved") ||
 				!strings.Contains(stderr.String(), "do not resume or start another Job") {
 				t.Fatalf("exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())

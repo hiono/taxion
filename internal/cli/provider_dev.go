@@ -280,6 +280,9 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 		Command: commandPath, Args: cliArgs,
 		WorkingDirectory: providerDir, Identity: identity,
 	}
+	if product {
+		config.TextHandler = func(text string) { fmt.Fprint(stderr, text) }
+	}
 	roleExecutionID, err := domain.NewID("exec")
 	if err != nil {
 		return report(stderr, err)
@@ -303,6 +306,9 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 			switch label {
 			case "Planner form question:", "Planner form answer:", "Planner question:", "Planner question answer:":
 				fmt.Fprintf(&humanClarifications, "\n\n%s\n%s", label, body)
+			}
+			if product {
+				fmt.Fprintln(stderr)
 			}
 			fmt.Fprintf(stdout, "%s\n%s\n\n", label, body)
 		}
@@ -354,6 +360,7 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 	if product {
 		fmt.Fprintln(stderr, "Planner and Reviewer use text-only sessions; Provider processes run on the host without OS isolation.")
+		fmt.Fprintln(stderr, "Provider text streams live below; partial output does not establish completion.")
 		textConfig.WorkingDirectory = textDir
 		textConfig.Args = append(append([]string(nil), cliArgs...), "--available-tools=ask_user", "--disable-builtin-mcps", "--no-custom-instructions")
 		textConfig.Identity.ConfigurationSHA256 = sha256Hex(strings.Join([]string{
