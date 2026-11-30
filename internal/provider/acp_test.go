@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -34,7 +35,28 @@ func TestACPHelperProcess(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		os.Exit(0)
 	}
-	if os.Getenv("COPILOT_GITHUB_TOKEN") != "" || os.Getenv("GH_TOKEN") != "" || os.Getenv("GITHUB_TOKEN") != "" {
+	if acpHelperSetting("windows-home") == "1" {
+		home := os.Getenv("HOME")
+		if home == "" || os.Getenv("USERPROFILE") != home ||
+			os.Getenv("APPDATA") != filepath.Join(home, ".config") ||
+			os.Getenv("LOCALAPPDATA") != filepath.Join(home, ".local", "share") ||
+			os.Getenv("TEMP") != acpHelperSetting("expected-temp") ||
+			os.Getenv("TMP") != acpHelperSetting("expected-tmp") {
+			os.Exit(21)
+		}
+	}
+	if acpHelperSetting("normal-profile") == "1" {
+		for _, name := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"} {
+			if os.Getenv(name) != os.Getenv("TAXION_TEST_EXPECT_"+name) {
+				os.Exit(22)
+			}
+		}
+		if os.Getenv("GITHUB_TOKEN") != "synthetic-inherited-token" {
+			os.Exit(23)
+		}
+	}
+	if acpHelperSetting("isolated") == "1" &&
+		(os.Getenv("COPILOT_GITHUB_TOKEN") != "" || os.Getenv("GH_TOKEN") != "" || os.Getenv("GITHUB_TOKEN") != "") {
 		os.Exit(17)
 	}
 	scanner := bufio.NewScanner(os.Stdin)
@@ -288,6 +310,8 @@ func TestACPHelperProcess(t *testing.T) {
 					os.Exit(1)
 				}
 				child := exec.Command(os.Args[0], "-test.run=TestACPHelperProcess")
+				// This deliberately surviving child must not lock the test workspace.
+				child.Dir = acpHelperSetting("hold-cwd")
 				child.Env = append(os.Environ(), "TAXION_ACP_HOLD_STDOUT=1")
 				child.Stdout = os.Stdout
 				if err := child.Start(); err != nil {
@@ -635,7 +659,7 @@ func TestACPAdapterCloseRetainsReaderFailureAfterCleanExit(t *testing.T) {
 	if err := adapter.trackProcess(process); err != nil {
 		t.Fatal(err)
 	}
-	process.wait(io.NopCloser(strings.NewReader("")), func() {})
+	process.wait(io.NopCloser(strings.NewReader("")))
 	deadline := time.Now().Add(time.Second)
 	for {
 		adapter.mu.Lock()
@@ -669,10 +693,9 @@ func TestACPWaitWithoutProcessStateIsUnconfirmed(t *testing.T) {
 	if err := adapter.trackProcess(process); err != nil {
 		t.Fatal(err)
 	}
-	cleaned := false
-	process.wait(io.NopCloser(strings.NewReader("")), func() { cleaned = true })
-	if command.ProcessState != nil || cleaned {
-		t.Fatalf("unconfirmed process state=%v cleaned=%t", command.ProcessState, cleaned)
+	process.wait(io.NopCloser(strings.NewReader("")))
+	if command.ProcessState != nil {
+		t.Fatalf("unconfirmed process state=%v", command.ProcessState)
 	}
 	select {
 	case <-process.done:
@@ -1151,6 +1174,73 @@ func TestACPProcessCallDrainsNotificationsWhileWaitingForResponse(t *testing.T) 
 	}
 }
 
+func TestACPProcessSetupCallDrainsSessionUpdatesWithoutCallback(t *testing.T) {
+	for _, formRequest := range []bool{false, true} {
+		name := "notification"
+		if formRequest {
+			name = "unsolicited form request"
+		}
+		t.Run(name, func(t *testing.T) {
+			stdoutReader, stdoutWriter := io.Pipe()
+			defer stdoutReader.Close()
+			writer := &acpTestWriter{}
+			process := newACPProcess(nil, writer)
+			process.closing.Store(true)
+			process.formHandler = func(context.Context, FormRequest) (FormResponse, error) {
+				t.Error("session setup invoked a form handler before a prompt")
+				return FormResponse{}, nil
+			}
+			writer.onWrite = func(frame []byte) {
+				var request struct {
+					ID json.RawMessage `json:"id"`
+				}
+				if err := json.Unmarshal(bytes.TrimSpace(frame), &request); err != nil {
+					return
+				}
+				go func() {
+					defer stdoutWriter.Close()
+					encoder := json.NewEncoder(stdoutWriter)
+					if formRequest {
+						_ = encoder.Encode(map[string]any{
+							"jsonrpc": "2.0", "id": 41, "method": "elicitation/create",
+							"params": map[string]any{"mode": "form", "sessionId": "new-session"},
+						})
+					} else {
+						_ = encoder.Encode(map[string]any{
+							"jsonrpc": "2.0", "method": "session/update",
+							"params": map[string]any{"sessionId": "new-session", "update": map[string]any{
+								"sessionUpdate": "agent_message_chunk",
+								"content":       map[string]string{"type": "text", "text": "Info: startup"},
+							}},
+						})
+					}
+					_ = encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": map[string]string{"sessionId": "new-session"}})
+				}()
+			}
+			go process.read(stdoutReader)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			result, err := process.call(ctx, "session/new", map[string]any{}, nil)
+			if formRequest {
+				if err == nil {
+					t.Fatal("setup silently discarded an unsolicited form request")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("setup call with session update: %v", err)
+			}
+			if !strings.Contains(string(result), "new-session") {
+				t.Fatalf("unexpected setup response: %s", result)
+			}
+			<-process.readerDone
+			if process.failure() != nil || len(process.updates) != 0 || process.updateBytes != 0 {
+				t.Fatalf("setup did not drain notifications: failure=%v, queued=%d, bytes=%d", process.failure(), len(process.updates), process.updateBytes)
+			}
+		})
+	}
+}
+
 func TestACPProcessWriteHonorsContextDeadline(t *testing.T) {
 	reader, writer := io.Pipe()
 	defer reader.Close()
@@ -1222,9 +1312,13 @@ func newACPTestStartRequest(prompt, roleExecutionID string) StartRequest {
 
 func newACPTestAdapter(t *testing.T) *ACPAdapter {
 	t.Helper()
+	if settings := os.Getenv("TAXION_ACP_HELPER"); settings != "" {
+		t.Setenv("TAXION_ACP_HELPER", settings+";hold-cwd="+os.TempDir()+
+			";expected-temp="+os.Getenv("TEMP")+";expected-tmp="+os.Getenv("TMP"))
+	}
 	adapter, err := NewACPAdapter(ACPConfig{
 		Command: os.Args[0], Args: []string{"-test.run=TestACPHelperProcess"},
-		WorkingDirectory: t.TempDir(), Identity: testIdentity(),
+		WorkingDirectory: t.TempDir(), HomeDirectory: t.TempDir(), Identity: testIdentity(),
 		Environment: []string{"TAXION_ACP_HELPER"},
 	})
 	if err != nil {
@@ -2289,19 +2383,23 @@ func TestACPAdapterDoesNotClaimReadOnlyEnforcement(t *testing.T) {
 }
 
 func TestACPAdapterPreservesPrivateConfiguredHomeDirectory(t *testing.T) {
+	t.Setenv("TAXION_ACP_HELPER", "1;isolated=1")
+	t.Setenv("GH_TOKEN", "synthetic-host-token")
 	profile := filepath.Join(t.TempDir(), "copilot-profile")
 	adapter, err := NewACPAdapter(ACPConfig{
 		Command: os.Args[0], Args: []string{"-test.run=TestACPHelperProcess"},
 		WorkingDirectory: t.TempDir(), HomeDirectory: profile, Identity: testIdentity(),
+		Environment: []string{"TAXION_ACP_HELPER"},
 	})
 	if err != nil {
 		t.Fatalf("NewACPAdapter: %v", err)
 	}
+
 	info, err := os.Stat(profile)
 	if err != nil {
 		t.Fatalf("stat profile: %v", err)
 	}
-	if info.Mode().Perm() != 0700 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0700 {
 		t.Fatalf("profile permissions = %o, want 700", info.Mode().Perm())
 	}
 	if err := os.MkdirAll(filepath.Join(profile, ".copilot"), 0700); err != nil {
@@ -2311,11 +2409,80 @@ func TestACPAdapterPreservesPrivateConfiguredHomeDirectory(t *testing.T) {
 	if err := os.WriteFile(credentialFile, []byte("local-test-profile"), 0600); err != nil {
 		t.Fatalf("write profile data: %v", err)
 	}
+	if _, err := adapter.Start(context.Background(), newACPTestStartRequest("home", "role_execution_home"), nil); err != nil {
+		t.Fatal(err)
+	}
 	if err := adapter.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if _, err := os.Stat(credentialFile); err != nil {
 		t.Fatalf("persistent profile data was removed: %v", err)
+	}
+}
+
+func TestACPAdapterInheritsNormalProfile(t *testing.T) {
+	profile := t.TempDir()
+	for _, name := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"} {
+		value := filepath.Join(profile, name)
+		t.Setenv(name, value)
+		t.Setenv("TAXION_TEST_EXPECT_"+name, value)
+	}
+	t.Setenv("GITHUB_TOKEN", "synthetic-inherited-token")
+	t.Setenv("TAXION_ACP_HELPER", "1;normal-profile=1")
+	adapter, err := NewACPAdapter(ACPConfig{
+		Command: os.Args[0], Args: []string{"-test.run=TestACPHelperProcess"},
+		WorkingDirectory: t.TempDir(), Identity: testIdentity(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adapter.Close()
+	if _, err := adapter.Start(context.Background(), newACPTestStartRequest("normal", "role_execution_normal"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(profile)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("normal profile was modified: %v", err)
+	}
+}
+
+func TestACPAdapterPreservesConfiguredHomePermissions(t *testing.T) {
+	profile := t.TempDir()
+	if err := os.Chmod(profile, 0755); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter, err := NewACPAdapter(ACPConfig{
+		Command: os.Args[0], Args: []string{"-test.run=TestACPHelperProcess"},
+		WorkingDirectory: t.TempDir(), HomeDirectory: profile, Identity: testIdentity(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adapter.Close()
+	after, err := os.Stat(profile)
+	if err != nil || after.Mode().Perm() != before.Mode().Perm() {
+		t.Fatal("explicit profile permissions were changed")
+	}
+}
+
+func TestACPAdapterSetsWindowsHomeVariables(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows profile environment")
+	}
+	t.Setenv("TAXION_ACP_HELPER", "1;windows-home=1")
+	adapter := newACPTestAdapter(t)
+	if _, err := adapter.Start(context.Background(), newACPTestStartRequest("home", "role_execution_home"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 

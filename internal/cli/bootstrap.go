@@ -100,9 +100,12 @@ func ready(args []string, stdout, stderr io.Writer, version VersionInfo) int {
 		return report(stderr, err)
 	}
 	bin := "'" + strings.ReplaceAll(executable, "'", "'\\''") + "'"
+	if runtime.GOOS == "windows" {
+		bin = "& '" + strings.ReplaceAll(executable, "'", "''") + "'"
+	}
 	fmt.Fprintf(stdout, `1. %[1]s init --dir <project>  Install the taxion-local agent skill.
 2. %[1]s doctor                Check local prerequisites.
-3. %[1]s provider login        Log in to the dedicated Copilot profile.
+3. %[1]s provider login        Log in only if the normal Copilot CLI profile needs authentication.
 4. %[1]s run --request "..." --working-directory <project> --allow-coder-tools [--review-source <tracked-path> ...]
 5. %[1]s job show <job-id>     Inspect the saved conversation.
 6. Inspect actual workspace changes and validation results separately.
@@ -122,11 +125,15 @@ func doctor(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	ok := true
-	if runtime.GOOS != "linux" {
-		fmt.Fprintln(stderr, "Local collaboration requires Linux")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		fmt.Fprintln(stderr, "Local collaboration requires Linux or Windows")
 		ok = false
 	}
-	for _, name := range []string{"copilot", "git", "diff"} {
+	tools := []string{"copilot", "git"}
+	if runtime.GOOS != "windows" {
+		tools = append(tools, "diff")
+	}
+	for _, name := range tools {
 		path, err := exec.LookPath(name)
 		if err != nil {
 			fmt.Fprintf(stderr, "%s not found in PATH\n", name)

@@ -1022,7 +1022,7 @@ func TestRunStopsBeforeProviderWhenJobIDCannotBeWritten(t *testing.T) {
 			os.Stdout, os.Stderr, VersionInfo{}))
 	}
 	if runtime.GOOS != "linux" {
-		t.Skip("taxion run currently supports Linux only")
+		t.Skip("fixture requires a POSIX shell and SIGPIPE behavior")
 	}
 	for _, brokenPipe := range []bool{false, true} {
 		t.Run(fmt.Sprintf("broken-pipe=%t", brokenPipe), func(t *testing.T) {
@@ -1077,7 +1077,7 @@ func TestRunStopsBeforeProviderWhenJobIDCannotBeWritten(t *testing.T) {
 
 func TestRunSetupFailureDoesNotClaimJob(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skip("taxion run currently supports Linux only")
+		t.Skip("fixture requires a POSIX shell and Unix TMPDIR failure injection")
 	}
 	helper := fakeCopilot(t)
 	marker := filepath.Join(t.TempDir(), "provider-started")
@@ -1127,8 +1127,8 @@ func TestRunSetupFailureDoesNotClaimJob(t *testing.T) {
 }
 
 func TestRunCollaboratesAndSavesLocalJob(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("taxion run currently supports Linux only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("taxion run supports Linux or Windows")
 	}
 	for _, consult := range []bool{false, true} {
 		t.Run(fmt.Sprintf("consult=%t", consult), func(t *testing.T) {
@@ -1185,8 +1185,8 @@ func TestRunCollaboratesAndSavesLocalJob(t *testing.T) {
 }
 
 func TestRunPausesAndContinuesSavedWork(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("taxion run currently supports Linux only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("taxion run supports Linux or Windows")
 	}
 	helper := fakeCopilot(t)
 	t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -1228,8 +1228,8 @@ func TestRunPausesAndContinuesSavedWork(t *testing.T) {
 }
 
 func TestRunDoesNotContinueUnresolvedJob(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("taxion run currently supports Linux only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("taxion run supports Linux or Windows")
 	}
 	helper := fakeCopilot(t)
 	t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -1253,8 +1253,8 @@ func TestRunDoesNotContinueUnresolvedJob(t *testing.T) {
 }
 
 func TestRunPreservesRequestWhenProviderFails(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("taxion run currently supports Linux only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("taxion run supports Linux or Windows")
 	}
 	helper := fakeCopilot(t)
 	t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -1287,7 +1287,7 @@ func TestRunPreservesRequestWhenProviderFails(t *testing.T) {
 func fakeOpenCode(t *testing.T) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
-		t.Skip("test helper uses a shell script")
+		return fakeNativeACP(t, "opencode")
 	}
 	executable, err := os.Executable()
 	if err != nil {
@@ -1306,7 +1306,7 @@ func fakeOpenCode(t *testing.T) string {
 func fakeCopilot(t *testing.T) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
-		t.Skip("test helper uses a shell script")
+		return fakeNativeACP(t, "copilot")
 	}
 	executable, err := os.Executable()
 	if err != nil {
@@ -1317,8 +1317,8 @@ func fakeCopilot(t *testing.T) string {
 	sessionFile := "'" + strings.ReplaceAll(filepath.Join(t.TempDir(), "reviewer-session-id"), "'", "'\\''") + "'"
 	script := fmt.Sprintf(`#!/bin/sh
 case "$*" in
-  "--acp --stdio") text_only=0 ;;
-  "--acp --stdio --available-tools=__taxion_no_tools__ --disable-builtin-mcps --no-custom-instructions"|"--acp --stdio --available-tools=ask_user --disable-builtin-mcps --no-custom-instructions") text_only=1 ;;
+  "--acp --stdio --no-auto-update") text_only=0 ;;
+  "--acp --stdio --no-auto-update --available-tools=__taxion_no_tools__ --disable-builtin-mcps --no-custom-instructions"|"--acp --stdio --no-auto-update --available-tools=ask_user --disable-builtin-mcps --no-custom-instructions") text_only=1 ;;
   *) exit 1 ;;
 esac
 TAXION_TEST_CLI_HELPER=1 TAXION_TEST_COPILOT=1 TAXION_TEST_TEXT_ONLY="$text_only" TAXION_TEST_REVIEW_SESSION_FILE=%s exec %s -test.run=^TestDevProviderACPHelper$
@@ -1329,9 +1329,51 @@ TAXION_TEST_CLI_HELPER=1 TAXION_TEST_COPILOT=1 TAXION_TEST_TEXT_ONLY="$text_only
 	return helper
 }
 
+func fakeNativeACP(t *testing.T, name string) string {
+	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := filepath.Join(t.TempDir(), name+".exe")
+	if err := os.WriteFile(helper, binary, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TAXION_TEST_NATIVE_CLI_HELPER", "1")
+	t.Setenv("TAXION_TEST_REVIEW_SESSION_FILE", filepath.Join(t.TempDir(), "reviewer-session-id"))
+	return helper
+}
+
+func TestMain(m *testing.M) {
+	if os.Getenv("TAXION_TEST_NATIVE_CLI_HELPER") == "1" && len(os.Args) > 1 &&
+		(os.Args[1] == "--acp" || os.Args[1] == "acp") {
+		textOnly := "0"
+		copilot := "1"
+		switch strings.Join(os.Args[1:], " ") {
+		case "acp":
+			copilot = ""
+		case "--acp --stdio --no-auto-update":
+		case "--acp --stdio --no-auto-update --available-tools=__taxion_no_tools__ --disable-builtin-mcps --no-custom-instructions",
+			"--acp --stdio --no-auto-update --available-tools=ask_user --disable-builtin-mcps --no-custom-instructions":
+			textOnly = "1"
+		default:
+			os.Exit(1)
+		}
+		os.Setenv("TAXION_TEST_CLI_HELPER", "1")
+		os.Setenv("TAXION_TEST_COPILOT", copilot)
+		os.Setenv("TAXION_TEST_TEXT_ONLY", textOnly)
+		os.Args = []string{os.Args[0], "-test.run=^TestDevProviderACPHelper$"}
+	}
+	os.Exit(m.Run())
+}
+
 func TestDevProviderRunOpenCode(t *testing.T) {
 	helper := fakeOpenCode(t)
-	t.Setenv("TAXION_TEST_HOST_SECRET", "must-not-be-inherited")
+	t.Setenv("TAXION_TEST_HOST_SECRET", "synthetic-inherited-setting")
 	var stdout, stderr bytes.Buffer
 	code := Run(context.Background(), []string{"dev", "provider", "run", "--provider", "opencode",
 		"--command", helper, "--working-directory", t.TempDir(), "--prompt", "hello"},
@@ -1342,7 +1384,7 @@ func TestDevProviderRunOpenCode(t *testing.T) {
 	}
 }
 
-func TestDevProviderRunRejectsUnconfirmedModel(t *testing.T) {
+func TestDevProviderRunPreservesConfiguredModel(t *testing.T) {
 	helper := fakeOpenCode(t)
 	work := t.TempDir()
 	if err := os.WriteFile(filepath.Join(work, "different-model"), nil, 0600); err != nil {
@@ -1352,11 +1394,11 @@ func TestDevProviderRunRejectsUnconfirmedModel(t *testing.T) {
 	code := Run(context.Background(), []string{"dev", "provider", "run", "--provider", "opencode",
 		"--command", helper, "--working-directory", work, "--prompt", "hello"},
 		&stdout, &stderr, VersionInfo{})
-	if code != 1 || !strings.Contains(stderr.String(), "did not confirm the required model") {
+	if code != 0 || !strings.Contains(stdout.String(), "hello from ACP") {
 		t.Fatalf("exit=%d, stdout=%q, stderr=%q", code, stdout.String(), stderr.String())
 	}
-	if _, err := os.Stat(filepath.Join(work, "prompt-reached")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("prompt was sent before model confirmation: %v", err)
+	if _, err := os.Stat(filepath.Join(work, "prompt-reached")); err != nil {
+		t.Fatalf("configured model was not used: %v", err)
 	}
 }
 
@@ -1675,8 +1717,8 @@ func TestDevProviderReviewCycle(t *testing.T) {
 }
 
 func TestRunQuestionsReturnToTheSameSessions(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("taxion run currently supports Linux only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("taxion run supports Linux or Windows")
 	}
 	helper := fakeCopilot(t)
 	t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -1743,8 +1785,8 @@ func TestRunQuestionsReturnToTheSameSessions(t *testing.T) {
 }
 
 func TestRunPlannerNativeForm(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("taxion run currently supports Linux only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("taxion run supports Linux or Windows")
 	}
 	helper := fakeCopilot(t)
 	t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -1774,8 +1816,8 @@ func TestRunPlannerNativeForm(t *testing.T) {
 }
 
 func TestRunStopsWhenHumanAnswerIsUnavailable(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("taxion run currently supports Linux only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("taxion run supports Linux or Windows")
 	}
 	helper := fakeCopilot(t)
 	t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -1826,8 +1868,8 @@ func TestQuestionsRequireAConfirmedMessageStart(t *testing.T) {
 }
 
 func TestRunStopsWhenReviewQuestionChangesWorkspace(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("taxion run currently supports Linux only")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("taxion run supports Linux or Windows")
 	}
 	helper := fakeCopilot(t)
 	t.Setenv("PATH", filepath.Dir(helper)+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -1928,8 +1970,8 @@ func TestDevProviderReviewAllowsOnlyCoderToolsWhenRequested(t *testing.T) {
 }
 
 func TestDevProviderReviewReceivesWorkspaceChanges(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("reviewing workspace changes requires Linux workspace snapshots")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("workspace snapshots require Linux or Windows")
 	}
 	helper := fakeOpenCode(t)
 	work := testGitWorkspace(t)
@@ -1956,7 +1998,7 @@ func TestDevProviderReviewReceivesWorkspaceChanges(t *testing.T) {
 
 func TestDevProviderReviewKeepsCoderAndEvidenceInSameWorkspace(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skip("workspace snapshots require Linux")
+		t.Skip("fixture replaces a held root via Linux descriptor cwd; Windows root replacement is refused and tested separately")
 	}
 	helper := fakeOpenCode(t)
 	work := testGitWorkspace(t)
@@ -2021,7 +2063,7 @@ func TestLocalReviewSourcesRequireExplicitTrackedLocalPaths(t *testing.T) {
 		}
 	}
 	work := testGitWorkspace(t)
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" || runtime.GOOS == "windows" {
 		if err := validateLocalReviewSources(context.Background(), work, []string{"tracked.txt"}); err != nil {
 			t.Fatalf("tracked source rejected: %v", err)
 		}
@@ -2032,8 +2074,8 @@ func TestLocalReviewSourcesRequireExplicitTrackedLocalPaths(t *testing.T) {
 }
 
 func TestLocalReviewSourcesUseTheValidatedWorkspace(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("review source capture requires Linux")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("review source capture requires Linux or Windows")
 	}
 	work := testGitWorkspace(t)
 	sources := []string{"tracked.txt"}
@@ -2051,7 +2093,23 @@ func TestLocalReviewSourcesUseTheValidatedWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Rename(work, work+"-original"); err != nil {
-		t.Fatal(err)
+		if runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+		evidence, _, err := captureLocalReviewEvidence(context.Background(), directory, sources)
+		if err != nil || strings.Contains(evidence, "replacement secret") {
+			t.Fatalf("locked source evidence = %q, error = %v", evidence, err)
+		}
+		if err := root.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(work, work+"-original"); err != nil {
+			t.Fatalf("workspace remains locked after close: %v", err)
+		}
+		if err := os.Rename(work+"-original", work); err != nil {
+			t.Fatal(err)
+		}
+		return
 	}
 	if err := os.Rename(replacement, work); err != nil {
 		t.Fatal(err)
@@ -2063,8 +2121,8 @@ func TestLocalReviewSourcesUseTheValidatedWorkspace(t *testing.T) {
 }
 
 func TestMissingReviewSourceNoticesAreBounded(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("review source capture requires Linux")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("review source capture requires Linux or Windows")
 	}
 	work := testGitWorkspace(t)
 	evidence, available, err := captureLocalReviewEvidence(context.Background(), work, []string{"missing"})
@@ -2093,8 +2151,8 @@ func TestMissingReviewSourceNoticesAreBounded(t *testing.T) {
 }
 
 func TestReviewSourceIgnoresUnrelatedIndexConflict(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("review source capture requires Linux")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("review source capture requires Linux or Windows")
 	}
 	work := testGitWorkspace(t)
 	installReviewSource(t, work, "conflict.txt", "conflict\n")
@@ -2122,8 +2180,8 @@ func TestReviewSourceIgnoresUnrelatedIndexConflict(t *testing.T) {
 }
 
 func TestDevProviderReviewRejectsInvalidSourcesBeforeProviderStarts(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("review source capture requires Linux")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("review source capture requires Linux or Windows")
 	}
 	for _, test := range []struct {
 		name  string
@@ -2142,7 +2200,7 @@ func TestDevProviderReviewRejectsInvalidSourcesBeforeProviderStarts(t *testing.T
 				t.Fatal(err)
 			}
 			if err := os.Symlink("tracked.txt", path); err != nil {
-				t.Fatal(err)
+				t.Skipf("symlinks unavailable: %v", err)
 			}
 		}},
 		{name: "binary", want: "not bounded text", setup: func(t *testing.T, path string) {
@@ -2160,10 +2218,8 @@ func TestDevProviderReviewRejectsInvalidSourcesBeforeProviderStarts(t *testing.T
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			work := testGitWorkspace(t)
-			helper := filepath.Join(t.TempDir(), "opencode")
-			if err := os.WriteFile(helper, []byte("#!/bin/sh\n: > provider-started\nexit 1\n"), 0700); err != nil {
-				t.Fatal(err)
-			}
+			helper := fakeOpenCode(t)
+			t.Setenv("TAXION_TEST_PROVIDER_START_MARKER", filepath.Join(work, "provider-started"))
 			const sourcePath = "docs/review-contract.txt"
 			installReviewSource(t, work, sourcePath, "review context\n")
 			test.setup(t, filepath.Join(work, filepath.FromSlash(sourcePath)))
@@ -2200,8 +2256,8 @@ func TestDevProviderReviewRejectsInvalidSourcesBeforeProviderStarts(t *testing.T
 }
 
 func TestDevProviderReviewUsesExplicitCurrentSourcesInAnotherRepository(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("review source capture requires Linux workspace snapshots")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("review source capture requires Linux or Windows workspace snapshots")
 	}
 	helper := fakeOpenCode(t)
 	work := testGitWorkspace(t)
@@ -2503,10 +2559,17 @@ func TestDevProviderACPHelper(t *testing.T) {
 	if os.Getenv("TAXION_TEST_CLI_HELPER") != "1" {
 		return
 	}
-	config, err := os.ReadFile(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "opencode", "opencode.json"))
-	if (os.Getenv("TAXION_TEST_COPILOT") != "1" && (err != nil || string(config) != `{"model":"opencode/big-pickle"}`)) ||
-		os.Getenv("TAXION_TEST_HOST_SECRET") != "" {
+	if marker := os.Getenv("TAXION_TEST_PROVIDER_START_MARKER"); marker != "" {
+		if err := os.WriteFile(marker, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
 		os.Exit(1)
+	}
+	if expected := os.Getenv("TAXION_TEST_EXPECT_HOME"); expected != "" {
+		config, err := os.ReadFile(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "existing-config"))
+		if os.Getenv("HOME") != expected || err != nil || string(config) != "synthetic-existing-config" {
+			os.Exit(1)
+		}
 	}
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
@@ -3038,58 +3101,39 @@ func TestDevProviderRunRejectsUnknownProvider(t *testing.T) {
 	}
 }
 
-func TestCopilotProfileEnvironmentUsesAllowlist(t *testing.T) {
-	profile := filepath.Join(t.TempDir(), "private-profile")
-	t.Setenv("PATH", "/trusted/bin")
-	if runtime.GOOS == "windows" {
-		if err := os.Unsetenv("PATH"); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("pAtH", "/trusted/bin")
-	}
-	t.Setenv("TMPDIR", "/tmp/taxion")
-	t.Setenv("LANG", "C.UTF-8")
-	t.Setenv("LC_ALL", "C.UTF-8")
-	t.Setenv("TERM", "dumb")
-	t.Setenv("HOME", "/host/home")
-	t.Setenv("XDG_CONFIG_HOME", "/host/config")
-	t.Setenv("GH_TOKEN", "gh-secret")
-	t.Setenv("GITHUB_TOKEN", "github-secret")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "cloud-secret")
-	t.Setenv("UNRELATED_SETTING", "must-not-leak")
-
-	got := make(map[string]string)
-	for _, entry := range copilotProfileEnvironment(profile) {
-		name, value, ok := strings.Cut(entry, "=")
-		if !ok {
-			t.Fatalf("environment entry %q has no separator", entry)
-		}
-		if _, exists := got[name]; exists {
-			t.Fatalf("environment contains duplicate %q", name)
-		}
-		got[name] = value
-	}
-
-	for name, want := range map[string]string{
-		"PATH":            "/trusted/bin",
-		"TMPDIR":          "/tmp/taxion",
-		"LANG":            "C.UTF-8",
-		"LC_ALL":          "C.UTF-8",
-		"TERM":            "dumb",
-		"HOME":            profile,
-		"XDG_CONFIG_HOME": filepath.Join(profile, ".config"),
-		"XDG_CACHE_HOME":  filepath.Join(profile, ".cache"),
-		"XDG_DATA_HOME":   filepath.Join(profile, ".local", "share"),
-	} {
-		if got[name] != want {
-			t.Errorf("%s = %q, want %q", name, got[name], want)
-		}
-	}
-	for _, name := range []string{
-		"GH_TOKEN", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "UNRELATED_SETTING",
-	} {
-		if _, exists := got[name]; exists {
-			t.Errorf("environment unexpectedly contains %s", name)
-		}
+func TestDevProviderRunInheritsNormalProfile(t *testing.T) {
+	for _, backend := range []string{"copilot", "opencode"} {
+		t.Run(backend, func(t *testing.T) {
+			helper := fakeOpenCode(t)
+			if backend == "copilot" {
+				helper = fakeCopilot(t)
+			}
+			profile := t.TempDir()
+			configDir := filepath.Join(profile, ".config")
+			if err := os.Mkdir(configDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			configFile := filepath.Join(configDir, "existing-config")
+			if err := os.WriteFile(configFile, []byte("synthetic-existing-config"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", profile)
+			t.Setenv("XDG_CONFIG_HOME", configDir)
+			t.Setenv("TAXION_TEST_EXPECT_HOME", profile)
+			var stdout, stderr bytes.Buffer
+			code := Run(context.Background(), []string{"dev", "provider", "run", "--provider", backend,
+				"--command", helper, "--working-directory", t.TempDir(), "--prompt", "hello"},
+				&stdout, &stderr, VersionInfo{})
+			if code != 0 {
+				t.Fatalf("exit=%d, stderr=%q", code, stderr.String())
+			}
+			data, err := os.ReadFile(configFile)
+			if err != nil || string(data) != "synthetic-existing-config" {
+				t.Fatal("normal profile configuration was modified")
+			}
+			if _, err := os.Stat(filepath.Join(configDir, "taxion", "providers", "copilot-cli")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("a dedicated provider profile was created")
+			}
+		})
 	}
 }

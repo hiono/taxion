@@ -26,6 +26,12 @@ a finished conversation is not proof of success or an independent review.
 
 Local collaboration saves a DRAFT conversation but does not record Job completion.
 
+Use the shell's existing interactive stdin or its supported running-process input.
+On Windows, invoke a quoted executable with PowerShell's `&` call operator.
+Do not change profiles, ACLs, ExecutionPolicy, or install tools to enable input.
+If interactive input cannot be maintained, report that limitation; do not apply
+Linux FIFO instructions on Windows.
+
 If your shell tool cannot write to a running command's stdin, on Linux keep the
 existing interactive input open using a private FIFO. Create a fresh `mktemp -d`
 directory (mode 0700) outside the project, create its `input` FIFO with mode

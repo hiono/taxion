@@ -106,8 +106,8 @@ func TestPlannerFormValidatesChoiceConstraints(t *testing.T) {
 }
 
 func TestPlannerFormInputCancellationDoesNotConsumeLaterInput(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("native forms are currently supported on Linux")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("native forms are supported on Linux or Windows")
 	}
 	input, writer, err := os.Pipe()
 	if err != nil {
@@ -130,8 +130,8 @@ func TestPlannerFormInputCancellationDoesNotConsumeLaterInput(t *testing.T) {
 }
 
 func TestPlannerFormWaitsForAnswerAfterQuestion(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("native forms are currently supported on Linux")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("native forms are supported on Linux or Windows")
 	}
 	input, writer, err := os.Pipe()
 	if err != nil {

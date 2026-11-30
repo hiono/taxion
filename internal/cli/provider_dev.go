@@ -39,20 +39,15 @@ func loginACPProvider(ctx context.Context, args []string, stdout, stderr io.Writ
 	if err != nil {
 		return report(stderr, err)
 	}
-	profile, err := copilotProfileDirectory()
-	if err != nil {
-		return report(stderr, err)
-	}
 	login := exec.CommandContext(ctx, commandPath, "login", "--device-code")
 	login.Stdin = os.Stdin
 	login.Stdout = stdout
 	login.Stderr = stderr
-	login.Env = copilotProfileEnvironment(profile)
 	if err := login.Run(); err != nil {
 		fmt.Fprintln(stderr, "Copilot CLI login failed")
 		return 1
 	}
-	fmt.Fprintf(stdout, "Copilot CLI profile: %s\n", profile)
+	fmt.Fprintln(stdout, "Copilot CLI login completed using its normal profile.")
 	return 0
 }
 
@@ -93,8 +88,8 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 		}
 		*prompt = *requestText
 		*review = true
-		if runtime.GOOS != "linux" {
-			fmt.Fprintln(stderr, "taxion run currently supports Linux only")
+		if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+			fmt.Fprintln(stderr, "taxion run currently supports Linux and Windows only")
 			return 1
 		}
 	} else if *requestText != "" || *pauseAfterCoder {
@@ -117,7 +112,7 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 		return 2
 	}
 	cliName, providerID := "Copilot CLI", "copilot-cli"
-	cliArgs := []string{"--acp", "--stdio"}
+	cliArgs := []string{"--acp", "--stdio", "--no-auto-update"}
 	executable := *command
 	if *backend == "opencode" {
 		cliName, providerID = "OpenCode CLI", "opencode"
@@ -135,27 +130,6 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	if err != nil {
 		return report(stderr, err)
 	}
-	var profile string
-	if *backend == "opencode" {
-		profile, err = os.MkdirTemp("", "taxion-opencode-")
-		if err != nil {
-			return report(stderr, err)
-		}
-		defer os.RemoveAll(profile)
-		configDir := filepath.Join(profile, ".config", "opencode")
-		if err := os.MkdirAll(configDir, 0700); err != nil {
-			return report(stderr, err)
-		}
-		if err := os.WriteFile(filepath.Join(configDir, "opencode.json"),
-			[]byte(`{"model":"opencode/big-pickle"}`), 0600); err != nil {
-			return report(stderr, err)
-		}
-	} else {
-		profile, err = copilotProfileDirectory()
-		if err != nil {
-			return report(stderr, err)
-		}
-	}
 	workingDir, err := filepath.Abs(*workingDirectory)
 	if err != nil {
 		return report(stderr, err)
@@ -167,15 +141,18 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 	reviewDir := workingDir
 	providerDir := workingDir
-	if runtime.GOOS == "linux" && *review && (*allowTools || len(reviewSources) > 0) {
+	if (runtime.GOOS == "linux" || runtime.GOOS == "windows") && *review && (*allowTools || len(reviewSources) > 0) {
 		root, err := openWorkspaceRoot(workingDir)
 		if err != nil {
 			return report(stderr, fmt.Errorf("open review workspace: %w", err))
 		}
 		defer root.Close()
 		reviewDir = workspaceRootDirectory(root)
-		// ACP processes must resolve the parent's descriptor, not their own.
-		providerDir = fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), root.Fd())
+		providerDir = reviewDir
+		if runtime.GOOS == "linux" {
+			// ACP processes must resolve the parent's descriptor, not their own.
+			providerDir = fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), root.Fd())
+		}
 	}
 	if err := validateLocalReviewSources(ctx, reviewDir, reviewSources); err != nil {
 		return report(stderr, err)
@@ -276,7 +253,7 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 		conversationContext += "\n\nContinue from the saved conversation and current working directory. Past workspace diffs are historical evidence, not proof of the current state. The workspace diff includes only differences relative to the workspace baseline captured after the Planner completed and before the Coder started; earlier changes are not included and require separate inspection. Inspect current files when needed. Do not automatically repeat completed operations or resend uncertain operations; ask the user when confirmation is needed."
 		promptText = conversationContext
 	}
-	nativePlannerForm := *review && *backend == "copilot" && runtime.GOOS == "linux"
+	nativePlannerForm := *review && *backend == "copilot" && (runtime.GOOS == "linux" || runtime.GOOS == "windows")
 	plannerQuestionInstruction := localQuestionInstruction("user")
 	if nativePlannerForm {
 		plannerQuestionInstruction = "If you need clarification from the user before continuing, use ask_user. Ask only when needed."
@@ -294,17 +271,14 @@ func runACPProvider(ctx context.Context, args []string, stdout, stderr io.Writer
 		promptText += "\n\nBefore answering, write one question for another agent to help with this request. Return only the question."
 	}
 	requestHash := sha256Hex(promptText)
-	configurationHash := sha256Hex(strings.Join([]string{commandPath, strings.Join(cliArgs, " "), providerDir, profile}, "\n"))
+	configurationHash := sha256Hex(strings.Join([]string{commandPath, strings.Join(cliArgs, " "), providerDir}, "\n"))
 	identity := provider.Identity{
 		ProviderID: providerID, AccountID: "local-profile", SDKVersion: "acp-v1",
 		ConfigurationSHA256: configurationHash,
 	}
 	config := provider.ACPConfig{
 		Command: commandPath, Args: cliArgs,
-		WorkingDirectory: providerDir, HomeDirectory: profile, Identity: identity,
-	}
-	if *backend == "opencode" {
-		config.RequiredModel = "opencode/big-pickle"
+		WorkingDirectory: providerDir, Identity: identity,
 	}
 	roleExecutionID, err := domain.NewID("exec")
 	if err != nil {
@@ -974,50 +948,6 @@ func localJobPrompt(job domain.Job, questionID string) (string, error) {
 		}
 	}
 	return "", errors.New("saved Job question was not found")
-}
-
-func copilotProfileDirectory() (string, error) {
-	configDir, err := os.UserConfigDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve user config directory: %w", err)
-	}
-	profile := filepath.Join(configDir, "taxion", "providers", "copilot-cli")
-	if err := os.MkdirAll(profile, 0700); err != nil {
-		return "", errors.New("create private Copilot CLI profile failed")
-	}
-	info, err := os.Lstat(profile)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return "", errors.New("Copilot CLI profile must be a real directory")
-	}
-	if err := os.Chmod(profile, 0700); err != nil {
-		return "", errors.New("restrict Copilot CLI profile permissions failed")
-	}
-	return profile, nil
-}
-
-func copilotProfileEnvironment(profile string) []string {
-	// Start from an allowlist: blocking a few known token names still leaks
-	// credentials introduced by other SDKs or local tooling.
-	allowed := map[string]struct{}{
-		"PATH": {}, "TMPDIR": {}, "LANG": {}, "LC_ALL": {}, "LC_CTYPE": {}, "TERM": {},
-	}
-	environment := make([]string, 0, len(allowed)+4)
-	for _, entry := range os.Environ() {
-		name, value, _ := strings.Cut(entry, "=")
-		if runtime.GOOS == "windows" {
-			name = strings.ToUpper(name)
-		}
-		if _, keep := allowed[name]; keep {
-			environment = append(environment, name+"="+value)
-		}
-	}
-	environment = append(environment,
-		"HOME="+profile,
-		"XDG_CONFIG_HOME="+filepath.Join(profile, ".config"),
-		"XDG_CACHE_HOME="+filepath.Join(profile, ".cache"),
-		"XDG_DATA_HOME="+filepath.Join(profile, ".local", "share"),
-	)
-	return environment
 }
 
 func sha256Hex(value string) string {

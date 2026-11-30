@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,16 +43,18 @@ const maxACPQueuedUpdateBytes = 8 * 1024 * 1024
 // Tool permission requests are denied by default; this adapter does not infer
 // Job authority from ACP prompts or tool metadata.
 type ACPConfig struct {
-	Command             string
-	Args                []string
-	WorkingDirectory    string
+	Command          string
+	Args             []string
+	WorkingDirectory string
+	// HomeDirectory optionally selects an alternate profile; empty inherits the CLI's normal profile.
 	HomeDirectory       string
 	Identity            Identity
 	RequiredModel       string
 	AllowToolRequests   bool
 	FormRoleExecutionID string
 	FormHandler         func(context.Context, FormRequest) (FormResponse, error)
-	// Environment lists non-secret host variables explicitly passed to the CLI.
+	// Environment lists additional non-secret host variables passed with an explicit alternate home.
+	// The default profile inherits the normal host environment.
 	Environment []string
 }
 
@@ -136,6 +139,8 @@ type acpProcess struct {
 	failErr           error
 	failOnce          sync.Once
 	stopOnce          sync.Once
+	killMu            sync.Mutex
+	killed            bool
 	closing           atomic.Bool
 	readerStarted     atomic.Bool
 	updateMu          sync.Mutex
@@ -203,9 +208,6 @@ func NewACPAdapter(config ACPConfig) (*ACPAdapter, error) {
 		info, err := os.Lstat(home)
 		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return nil, errors.New("ACP home directory must be a real directory")
-		}
-		if err := os.Chmod(home, 0700); err != nil {
-			return nil, errors.New("ACP home directory permissions could not be restricted")
 		}
 		config.HomeDirectory = home
 	}
@@ -1113,30 +1115,15 @@ func joinACPProcessErrors(current, incoming error) error {
 
 func (a *ACPAdapter) startProcess(formHandler func(context.Context, FormRequest) (FormResponse, error)) (*acpProcess, error) {
 	homeDir := a.config.HomeDirectory
-	cleanupHome := func() {}
-	if homeDir == "" {
-		var err error
-		homeDir, err = os.MkdirTemp("", "taxion-acp-home-")
-		if err != nil {
-			return nil, errors.New("prepare isolated ACP home failed")
-		}
-		cleanupHome = func() { _ = os.RemoveAll(homeDir) }
-	} else if err := os.MkdirAll(homeDir, 0700); err != nil {
-		return nil, errors.New("prepare persistent ACP home failed")
-	}
-	for _, directory := range []string{".config", ".cache", ".local/share"} {
-		if err := os.MkdirAll(filepath.Join(homeDir, directory), 0700); err != nil {
-			cleanupHome()
-			return nil, errors.New("prepare ACP home failed")
-		}
-	}
-	if a.config.HomeDirectory != "" {
-		if err := os.Chmod(homeDir, 0700); err != nil {
-			return nil, errors.New("restrict persistent ACP home permissions failed")
-		}
+	if homeDir != "" {
 		info, err := os.Lstat(homeDir)
 		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return nil, errors.New("persistent ACP home must be a real directory")
+			return nil, errors.New("ACP home must be a real directory")
+		}
+		for _, directory := range []string{".config", ".cache", ".local/share"} {
+			if err := os.MkdirAll(filepath.Join(homeDir, directory), 0700); err != nil {
+				return nil, errors.New("prepare ACP home failed")
+			}
 		}
 	}
 	command := exec.Command(a.config.Command, a.config.Args...)
@@ -1144,27 +1131,37 @@ func (a *ACPAdapter) startProcess(formHandler func(context.Context, FormRequest)
 	// Leave Stderr nil so os/exec connects it directly to the null device.
 	stdin, err := command.StdinPipe()
 	if err != nil {
-		cleanupHome()
 		return nil, errors.New("start ACP stdin pipe failed")
 	}
 	stdoutRead, stdoutWrite, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
-		cleanupHome()
 		return nil, errors.New("start ACP stdout pipe failed")
 	}
 	command.Stdout = stdoutWrite
-	env := []string{
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + homeDir,
-		"TMPDIR=" + os.TempDir(),
-		"XDG_CONFIG_HOME=" + filepath.Join(homeDir, ".config"),
-		"XDG_CACHE_HOME=" + filepath.Join(homeDir, ".cache"),
-		"XDG_DATA_HOME=" + filepath.Join(homeDir, ".local", "share"),
-	}
-	for _, name := range a.config.Environment {
-		if value, ok := os.LookupEnv(name); ok {
-			env = append(env, name+"="+value)
+	env := os.Environ()
+	if homeDir != "" {
+		env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + homeDir,
+			"TMPDIR=" + os.TempDir(),
+			"XDG_CONFIG_HOME=" + filepath.Join(homeDir, ".config"),
+			"XDG_CACHE_HOME=" + filepath.Join(homeDir, ".cache"),
+			"XDG_DATA_HOME=" + filepath.Join(homeDir, ".local", "share"),
+		}
+		if runtime.GOOS == "windows" {
+			env = append(env,
+				"USERPROFILE="+homeDir,
+				"APPDATA="+filepath.Join(homeDir, ".config"),
+				"LOCALAPPDATA="+filepath.Join(homeDir, ".local", "share"),
+				"TEMP="+os.Getenv("TEMP"),
+				"TMP="+os.Getenv("TMP"),
+			)
+		}
+		for _, name := range a.config.Environment {
+			if value, ok := os.LookupEnv(name); ok {
+				env = append(env, name+"="+value)
+			}
 		}
 	}
 	command.Env = env
@@ -1176,7 +1173,6 @@ func (a *ACPAdapter) startProcess(formHandler func(context.Context, FormRequest)
 		_ = stdin.Close()
 		_ = stdoutRead.Close()
 		_ = stdoutWrite.Close()
-		cleanupHome()
 		return nil, errors.New("start Copilot CLI ACP process failed")
 	}
 	_ = stdoutWrite.Close()
@@ -1192,11 +1188,11 @@ func (a *ACPAdapter) startProcess(formHandler func(context.Context, FormRequest)
 	}
 	process.readerStarted.Store(true)
 	go process.read(stdoutRead)
-	go process.wait(stdoutRead, cleanupHome)
+	go process.wait(stdoutRead)
 	return process, nil
 }
 
-func (p *acpProcess) wait(stdoutRead io.ReadCloser, cleanupHome func()) {
+func (p *acpProcess) wait(stdoutRead io.ReadCloser) {
 	if p.cancelForms != nil {
 		defer p.cancelForms()
 	}
@@ -1208,7 +1204,10 @@ func (p *acpProcess) wait(stdoutRead io.ReadCloser, cleanupHome func()) {
 			return
 		}
 		p.exitErr = errACPProcessFailed
-		if p.cmd.ProcessState.ExitCode() == -1 {
+		p.killMu.Lock()
+		killed := p.killed
+		p.killMu.Unlock()
+		if p.cmd.ProcessState.ExitCode() == -1 || runtime.GOOS == "windows" && killed {
 			p.exitErr = errACPProcessTerminated
 		}
 	}
@@ -1233,7 +1232,6 @@ func (p *acpProcess) wait(stdoutRead io.ReadCloser, cleanupHome func()) {
 	if err := p.failure(); err != nil && !errors.Is(err, errACPStdoutClosed) {
 		p.exitErr = errors.Join(p.exitErr, fmt.Errorf("%w: %v", errACPTransportFailed, err))
 	}
-	cleanupHome()
 	close(p.done)
 }
 
@@ -1461,7 +1459,9 @@ func (p *acpProcess) terminate() {
 			_ = p.stdin.Close()
 		}
 		if p.cmd != nil && p.cmd.Process != nil {
-			_ = p.cmd.Process.Kill()
+			p.killMu.Lock()
+			p.killed = p.cmd.Process.Kill() == nil
+			p.killMu.Unlock()
 		}
 	})
 }
@@ -1618,6 +1618,16 @@ func (p *acpProcess) callForSession(ctx context.Context, session *acpSession, me
 	}
 	if err := p.failure(); err != nil {
 		return nil, errors.New("ACP transport failed")
+	}
+	if onUpdate == nil && (method == "initialize" || method == "session/new") {
+		// Session setup can emit notifications before the first prompt.
+		onUpdate = func(raw json.RawMessage) error {
+			var message acpMessage
+			if json.Unmarshal(raw, &message) != nil || message.Method != "session/update" || len(message.ID) != 0 {
+				return errors.New("unexpected ACP request during session setup")
+			}
+			return nil
+		}
 	}
 	if onUpdate != nil {
 		p.beginUpdateConsumer()

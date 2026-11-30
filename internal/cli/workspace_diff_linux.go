@@ -21,6 +21,10 @@ func openWorkspaceRoot(directory string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), directory), nil
 }
 
+func workspaceRootDirectory(root *os.File) string {
+	return fmt.Sprintf("/proc/self/fd/%d", root.Fd())
+}
+
 func readWorkspaceFile(ctx context.Context, root *os.File, path string, submodule, reviewSource bool) (workspaceFile, bool, error) {
 	parts := strings.Split(path, "/")
 	parent := int(root.Fd())

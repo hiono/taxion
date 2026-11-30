@@ -39,10 +39,6 @@ type indexEntry struct {
 	oid  string
 }
 
-func workspaceRootDirectory(root *os.File) string {
-	return fmt.Sprintf("/proc/self/fd/%d", root.Fd())
-}
-
 func workspaceIndex(ctx context.Context, directory string, selected []string) (map[string]indexEntry, error) {
 	args := []string{"--literal-pathspecs", "ls-files", "--cached", "--stage", "-z", "--"}
 	if selected == nil {
@@ -330,14 +326,14 @@ func redactPreRunWorktreeAdditions(diff string, old workspaceFile) (string, erro
 	}
 	lines := make(map[string]bool)
 	for _, line := range strings.Split(string(data), "\n") {
-		lines[line] = true
+		lines[strings.TrimSuffix(line, "\r")] = true
 	}
 	var result strings.Builder
 	inHunk := false
 	for _, line := range strings.SplitAfter(diff, "\n") {
 		if strings.HasPrefix(line, "@@ ") {
 			inHunk = true
-		} else if inHunk && strings.HasPrefix(line, "+") && lines[strings.TrimSuffix(line[1:], "\n")] {
+		} else if inHunk && strings.HasPrefix(line, "+") && lines[strings.TrimSuffix(strings.TrimSuffix(line[1:], "\n"), "\r")] {
 			result.WriteString("+[pre-run worktree content omitted]\n")
 			continue
 		}
@@ -389,6 +385,13 @@ func workspaceFileDiff(ctx context.Context, path string, old, now workspaceFile,
 	for _, line := range lines {
 		switch {
 		case strings.HasPrefix(line, "diff --git "), strings.HasPrefix(line, "index "), strings.HasPrefix(line, "new file mode "), strings.HasPrefix(line, "deleted file mode "):
+		case strings.HasPrefix(line, "@@ "):
+			// Git appends unchanged function context even with zero context.
+			ranges, _, ok := strings.Cut(line[3:], "@@")
+			if !ok {
+				return "", errors.New("invalid workspace diff hunk")
+			}
+			fmt.Fprintf(&header, "@@ %s@@\n", ranges)
 		case strings.HasPrefix(line, "--- "):
 			if before {
 				fmt.Fprintf(&header, "--- %s\n", strconv.Quote("a/"+path))
