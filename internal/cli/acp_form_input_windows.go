@@ -41,7 +41,11 @@ func readPlannerFormLine(ctx context.Context, input *bufio.Reader, file *os.File
 		if err != nil {
 			return "", err
 		}
-		defer func() { resultErr = errors.Join(resultErr, console.Close()) }()
+		defer func() {
+			if err := console.Close(); err != nil {
+				resultErr = errors.Join(resultErr, err)
+			}
+		}()
 		input = bufio.NewReader(console)
 	}
 	readLine := func() (string, error) {
@@ -110,7 +114,11 @@ func readPlannerFormLine(ctx context.Context, input *bufio.Reader, file *os.File
 		result := <-done
 		return result.line, result.err
 	}
-	defer func() { resultErr = errors.Join(resultErr, windows.CloseHandle(thread)) }()
+	defer func() {
+		if err := windows.CloseHandle(thread); err != nil {
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
 	select {
 	case result := <-done:
 		return result.line, result.err

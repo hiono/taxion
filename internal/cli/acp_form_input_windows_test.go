@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -95,29 +96,42 @@ func TestWindowsConsoleFormInput(t *testing.T) {
 		}()
 		return done
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	t.Run("echo-before-enter", func(t *testing.T) {
-		done := startRead(ctx)
-		writeInput("abc")
+	position := func(t *testing.T) uint32 {
+		t.Helper()
+		var info windows.ConsoleScreenBufferInfo
+		if err := windows.GetConsoleScreenBufferInfo(windows.Handle(output.Fd()), &info); err != nil {
+			t.Fatal(err)
+		}
+		return uint32(uint16(info.CursorPosition.X)) | uint32(uint16(info.CursorPosition.Y))<<16
+	}
+	waitEcho := func(t *testing.T, expected string, position uint32) {
+		t.Helper()
 		until := time.Now().Add(2 * time.Second)
 		for {
 			var text [64]uint16
 			var count uint32
 			ok, _, err := formKernel32.NewProc("ReadConsoleOutputCharacterW").Call(
-				output.Fd(), uintptr(unsafe.Pointer(&text[0])), uintptr(len(text)), 0, uintptr(unsafe.Pointer(&count)))
+				output.Fd(), uintptr(unsafe.Pointer(&text[0])), uintptr(len(text)), uintptr(position), uintptr(unsafe.Pointer(&count)))
 			if ok == 0 {
 				t.Fatal(err)
 			}
-			if strings.Contains(string(utf16.Decode(text[:count])), "abc") {
-				break
+			if strings.Contains(string(utf16.Decode(text[:count])), expected) {
+				return
 			}
 			if time.Now().After(until) {
 				t.Fatal("typed characters were not echoed before Enter")
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+	}
+
+	t.Run("echo-before-enter", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		position := position(t)
+		done := startRead(ctx)
+		writeInput("abc")
+		waitEcho(t, "abc", position)
 		writeInput("\r")
 		got := <-done
 		if got.err != nil || strings.TrimRight(got.line, "\r\n") != "abc" {
@@ -128,6 +142,8 @@ func TestWindowsConsoleFormInput(t *testing.T) {
 		return
 	}
 	t.Run("decoded-buffer", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 		done := startRead(ctx)
 		text := strings.Repeat("あ", 1500)
 		writeInput(text + "\r")
@@ -136,20 +152,43 @@ func TestWindowsConsoleFormInput(t *testing.T) {
 			t.Fatalf("UTF-8 answer: bytes=%d, err=%v", len(got.line), got.err)
 		}
 	})
+	if t.Failed() {
+		return
+	}
 	t.Run("cancel-then-later-answer", func(t *testing.T) {
-		canceled, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+		canceled, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
+		position := position(t)
+		done := startRead(canceled)
+		writeInput("cancel marker")
+		waitEcho(t, "cancel marker", position)
 		start := time.Now()
-		got := <-startRead(canceled)
+		stop()
+		got := <-done
 		t.Logf("canceled read completed after %s", time.Since(start))
-		if !errors.Is(got.err, context.DeadlineExceeded) {
+		if !errors.Is(got.err, context.Canceled) {
 			t.Fatalf("cancel cooked read: %v", got.err)
 		}
-		done := startRead(ctx)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		done = startRead(ctx)
 		writeInput("later\r")
 		got = <-done
 		if got.err != nil || strings.TrimRight(got.line, "\r\n") != "later" {
 			t.Fatalf("later answer: %q, %v", got.line, got.err)
+		}
+	})
+	if t.Failed() {
+		return
+	}
+	t.Run("eof-identity", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		done := startRead(ctx)
+		writeInput(":cancel\x1a\r")
+		got := <-done
+		if got.line != ":cancel" || got.err != io.EOF {
+			t.Fatalf("partial cancel answer must retain EOF identity: %q, %v", got.line, got.err)
 		}
 	})
 	var after uint32
