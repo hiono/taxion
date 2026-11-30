@@ -1619,6 +1619,16 @@ func (p *acpProcess) callForSession(ctx context.Context, session *acpSession, me
 	if err := p.failure(); err != nil {
 		return nil, errors.New("ACP transport failed")
 	}
+	if onUpdate == nil && (method == "initialize" || method == "session/new") {
+		// Session setup can emit notifications before the first prompt.
+		onUpdate = func(raw json.RawMessage) error {
+			var message acpMessage
+			if json.Unmarshal(raw, &message) != nil || message.Method != "session/update" || len(message.ID) != 0 {
+				return errors.New("unexpected ACP request during session setup")
+			}
+			return nil
+		}
+	}
 	if onUpdate != nil {
 		p.beginUpdateConsumer()
 		defer func() {

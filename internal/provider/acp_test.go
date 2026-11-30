@@ -1174,6 +1174,73 @@ func TestACPProcessCallDrainsNotificationsWhileWaitingForResponse(t *testing.T) 
 	}
 }
 
+func TestACPProcessSetupCallDrainsSessionUpdatesWithoutCallback(t *testing.T) {
+	for _, formRequest := range []bool{false, true} {
+		name := "notification"
+		if formRequest {
+			name = "unsolicited form request"
+		}
+		t.Run(name, func(t *testing.T) {
+			stdoutReader, stdoutWriter := io.Pipe()
+			defer stdoutReader.Close()
+			writer := &acpTestWriter{}
+			process := newACPProcess(nil, writer)
+			process.closing.Store(true)
+			process.formHandler = func(context.Context, FormRequest) (FormResponse, error) {
+				t.Error("session setup invoked a form handler before a prompt")
+				return FormResponse{}, nil
+			}
+			writer.onWrite = func(frame []byte) {
+				var request struct {
+					ID json.RawMessage `json:"id"`
+				}
+				if err := json.Unmarshal(bytes.TrimSpace(frame), &request); err != nil {
+					return
+				}
+				go func() {
+					defer stdoutWriter.Close()
+					encoder := json.NewEncoder(stdoutWriter)
+					if formRequest {
+						_ = encoder.Encode(map[string]any{
+							"jsonrpc": "2.0", "id": 41, "method": "elicitation/create",
+							"params": map[string]any{"mode": "form", "sessionId": "new-session"},
+						})
+					} else {
+						_ = encoder.Encode(map[string]any{
+							"jsonrpc": "2.0", "method": "session/update",
+							"params": map[string]any{"sessionId": "new-session", "update": map[string]any{
+								"sessionUpdate": "agent_message_chunk",
+								"content":       map[string]string{"type": "text", "text": "Info: startup"},
+							}},
+						})
+					}
+					_ = encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": map[string]string{"sessionId": "new-session"}})
+				}()
+			}
+			go process.read(stdoutReader)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			result, err := process.call(ctx, "session/new", map[string]any{}, nil)
+			if formRequest {
+				if err == nil {
+					t.Fatal("setup silently discarded an unsolicited form request")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("setup call with session update: %v", err)
+			}
+			if !strings.Contains(string(result), "new-session") {
+				t.Fatalf("unexpected setup response: %s", result)
+			}
+			<-process.readerDone
+			if process.failure() != nil || len(process.updates) != 0 || process.updateBytes != 0 {
+				t.Fatalf("setup did not drain notifications: failure=%v, queued=%d, bytes=%d", process.failure(), len(process.updates), process.updateBytes)
+			}
+		})
+	}
+}
+
 func TestACPProcessWriteHonorsContextDeadline(t *testing.T) {
 	reader, writer := io.Pipe()
 	defer reader.Close()
