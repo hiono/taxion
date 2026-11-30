@@ -40,8 +40,8 @@ func testGitWorkspace(t *testing.T) string {
 
 func testCaptureWorkspaceBaseline(t *testing.T, dir string) (*workspaceBaseline, error) {
 	t.Helper()
-	if runtime.GOOS != "linux" {
-		t.Skip("workspace snapshots require Linux")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("workspace snapshots require Linux or Windows")
 	}
 	baseline, err := captureWorkspaceBaseline(context.Background(), dir)
 	if baseline != nil {
@@ -70,6 +70,17 @@ func TestWorkspaceSnapshotStillHashesWholeLargeFile(t *testing.T) {
 	}
 	if !file.large || file.hash != sha256.Sum256(input) {
 		t.Fatal("large workspace file was not fully hashed")
+	}
+}
+
+func TestStagedDiffRedactsPreRunCRLFContent(t *testing.T) {
+	old, err := snapshotData(strings.NewReader("preexisting private line\r\n"), "100644")
+	if err != nil {
+		t.Fatal(err)
+	}
+	diff, err := redactPreRunWorktreeAdditions("@@ -0,0 +1,2 @@\n+preexisting private line\n+new line\n", old)
+	if err != nil || strings.Contains(diff, "preexisting private line") || !strings.Contains(diff, "+new line") {
+		t.Fatalf("redacted diff = %q, error = %v", diff, err)
 	}
 }
 
@@ -127,7 +138,19 @@ func TestWorkspaceDiffDoesNotReadReplacementRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Rename(dir, dir+"-original"); err != nil {
-		t.Fatal(err)
+		if runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+		if diff, err := baseline.diff(context.Background()); err != nil || strings.Contains(diff, "replacement secret") {
+			t.Fatalf("locked root diff = %q, error = %v", diff, err)
+		}
+		if err := baseline.close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(dir, dir+"-original"); err != nil {
+			t.Fatalf("root remains locked after close: %v", err)
+		}
+		return
 	}
 	if err := os.Rename(replacement, dir); err != nil {
 		t.Fatal(err)
@@ -191,9 +214,9 @@ func TestWorkspaceDiffOutsideGitIsExplicitlyUnavailable(t *testing.T) {
 	}
 }
 
-func TestWorkspaceBaselineUnsupportedOnNonLinux(t *testing.T) {
-	if runtime.GOOS == "linux" {
-		t.Skip("Linux supports workspace snapshots")
+func TestWorkspaceBaselineUnsupportedPlatform(t *testing.T) {
+	if runtime.GOOS == "linux" || runtime.GOOS == "windows" {
+		t.Skip("Linux and Windows support workspace snapshots")
 	}
 	dir := testGitWorkspace(t)
 	if _, err := captureWorkspaceBaseline(context.Background(), dir); err == nil ||
@@ -215,7 +238,7 @@ func TestWorkspaceDiffHandlesLargeWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(baseline.snapshot)
-	if err != nil || info.Mode().Perm() != 0700 {
+	if err != nil || !info.IsDir() || runtime.GOOS != "windows" && info.Mode().Perm() != 0700 {
 		t.Fatalf("snapshot permissions=%v err=%v", info, err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("small change\n"), 0600); err != nil {

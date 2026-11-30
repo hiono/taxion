@@ -27,8 +27,8 @@ Taxion は、最初から完全な要求仕様や実装手順を利用者へ要�
 
 ## 現在利用できる機能
 
-- `taxion provider login`：Copilot CLIをTaxion専用のローカルプロファイルへログインします。
-- `taxion run --request "..." --allow-coder-tools --working-directory <path>`：Linux上でPlanner、Coder、Reviewerを順に実行し、レビュー後にCoderへ修正を依頼して再レビューします。Copilot CLI、Git、`diff`が必要です。PlannerとReviewerは編集用ツールを使用せず、Plannerは必要時に利用者へフォームで質問します。Coderのホスト実行は明示指定が必要です。ProviderとCoderはOS隔離されず、Coderは指定ディレクトリ外やネットワークにもアクセスできます。
+- `taxion provider login`：通常のCopilot CLIプロファイルへログインします。単体CLIで認証済みなら再ログインは不要です。
+- `taxion run --request "..." --allow-coder-tools --working-directory <path>`：Linux/Windows上でPlanner、Coder、Reviewerを順に実行し、レビュー後にCoderへ修正を依頼して再レビューします。Copilot CLIとGit、Linuxでは`diff`も必要です。Windowsの差分はGitで比較します。PlannerとReviewerは編集用ツールを使用せず、Plannerは必要時に利用者へフォームで質問します。Coderのホスト実行は明示指定が必要です。ProviderとCoderはOS隔離されず、Coderは指定ディレクトリ外やネットワークにもアクセスできます。
 - ローカル実行はOIDC認証や操作ごとの許可を要求せず、会話をローカルJobに保存します。Trusted Jobの承認・完了、自動復旧、対象の固定、実行中の排他を提供するものではありません。失敗時の変更と保存済みの会話は残り、終了後の子プロセス停止は保証されません。
 - `taxion auth login`：OIDC Authorization Code Flow with PKCEでHUMAN Principalを検証します。ログインSessionやtokenは保存しません。
 - `taxion job create --request "..."`：OIDC認証後、原文依頼とIntakeProvenanceを同一Job transactionで保存したDRAFT Jobを作成します。
@@ -36,9 +36,9 @@ Taxion は、最初から完全な要求仕様や実装手順を利用者へ要�
 - `taxion job start-planning --authorization-id <grant-id> <job-id>`：OIDC再認証後、grantを再検証し、Taskless PLANNER RoleExecutionとProvider Start intentを永続化します。Providerは起動しません。
 - `taxion job message --body "..." <job-id>`：OIDC再認証後、Jobの所有者からControllerへの補足を保存します。`--to <role-execution-id>` で宛先、`--reply-to <message-id>` で返信先を指定できます。保存のみで、Agentへの自動配送は行いません。
 - `taxion dev job create --request "..."`：開発・永続化テスト専用の未認証ローカルDRAFT Jobを作成します。
-- `taxion dev provider login`：Copilot CLIをTaxion専用のローカルプロファイルへログインします。
+- `taxion dev provider login`：通常のCopilot CLIプロファイルへログインします。
 - `taxion dev provider run --prompt "..."`：Copilot CLIをACP stdioで起動し、自然言語promptを1回送信して応答を表示します。ツール権限要求はすべて拒否します。ACP AdapterはTask実行を受け付けません。これはProvider接続のスモークテストであり、承認済みJobのCoder実行ではありません。
-- `taxion dev provider run --provider opencode --prompt "..."`：OpenCodeの`opencode/big-pickle`を一時プロファイルで起動するスモークテストです。Jobには接続されません。
+- `taxion dev provider run --provider opencode --prompt "..."`：OpenCodeの既存プロファイルとモデル設定を使うスモークテストです。Jobには接続されません。
 - `taxion dev provider run --provider opencode --job <local-job-id>`：未認証のローカルDRAFT Jobに限り、依頼と過去の会話を自然言語でProviderへ渡し、Controller / Orchestrator間の記録として同じJobへ保存します。`--prompt`を省略するとJobの依頼を使います。各実行は新しいSessionを開始し、履歴のコピーで文脈を再構成します。Provider失敗時も送信前に保存した入力は残ります。取得した応答は保存してからProviderを終了します。認可済みJob実行やAgent間自動配送ではありません。
 - 上記に `--consult` を付けると、主Agentの質問を別Sessionへ渡し、その回答を同じ主Agent Sessionへ戻します。質問・回答はOrchestratorによる記録として返信関係をつけて順に保存し、失敗時も保存済みの内容は残ります。質問を必ず一回求める開発用の実験であり、RoleExecution間の配送や終了後のSession再開ではありません。
 - 上記に `--review` を付けると、Plannerの計画をCoderへ、CoderのテキストをReviewerへ渡し、指摘を同じCoder Sessionへ戻した後、必要な文脈を新しいReviewer Sessionへ渡して再レビューします。`--consult` も付けると、Coderに質問を一つ求め、同じPlanner Sessionの回答を同じCoder Sessionへ戻してから作業を続けます。各応答はOrchestratorの記録として順に保存します。既定ではツール権限要求を拒否します。
@@ -82,15 +82,17 @@ taxion dev provider login
 taxion dev provider run --prompt "この依頼を一文で要約してください"
 ```
 
-Copilot CLIはTaxion専用のprivate profileで認証します。Providerのtool permission requestはすべて拒否されます。このコマンドはACP接続と応答取得の確認用であり、Jobに束縛したPlanner / Coder実行ではありません。GitHub Actions artifactから取得した場合は、ZIP展開後に`chmod +x ./taxion`を実行してください。
+Copilot CLIとOpenCodeは単体CLIと同じOSユーザーの既存プロファイル、認証、環境変数と設定を使います。Taxionは通常のHOMEやWindowsのUSERPROFILE/APPDATAを別プロファイルへ置換せず、既存プロファイルの権限を書き換えません。ACP Adapterの明示的なHomeDirectory指定は別プロファイルを選ぶ用途として維持しますが、既存ディレクトリのACL変更許可とは扱いません。Providerのtool permission requestはすべて拒否されます。このコマンドはACP接続と応答取得の確認用であり、Jobに束縛したPlanner / Coder実行ではありません。GitHub Actions artifactから取得した場合は、ZIP展開後に`chmod +x ./taxion`を実行してください。
 
-OpenCodeでは送信前にACP Sessionが`opencode/big-pickle`を選択中と報告したことを確認します。プロジェクト等の設定がこれを上書きした場合や選択を確認できない場合は送信せずに失敗します。
+OpenCodeのモデルは通常のCLI設定に従い、Taxionが固定モデルの設定ファイルを生成することはありません。
 
 JobはSQLiteへtransactionで保存し、Command receiptとpayload hashを照合します。既定の保存先はOSのユーザー設定ディレクトリ配下の taxion/jobs.sqlite です。`--store` で保存先を明示できます。
 
 保存形式はschema version 5です。旧版からの更新前に旧Taxionプロセスを停止し、DBをバックアップしてください。version 3はDBを開いたとき自動更新され、旧版では開けなくなります。会話のある旧ローカルJobは、正常終了済みでも会話は読めますが、同じJobでのProvider実行はできません。[更新・バックアップ手順](docs/usage.md#保存先)と未完了Jobの制約を確認してください。利用量の確認と制限はProviderに任せ、Taxionには記録しません。
 
 UnixではSQLiteを開く前にデータベースと既存のjournalファイルの権限を所有者のみの読み書きに制限します。保存先には、ほかのユーザーがファイルを置き換えられないディレクトリを指定してください。
+
+Windowsでは既存ディレクトリ、通常プロファイル、temp/worktreeやネットワークドライブのACL・継承を自動変更しません。保存物は私有のユーザー設定ディレクトリ等へ置き、権限不足をACL書換や昇格で解消しません。ネットワークドライブでの動作は未検証です。
 
 Trusted JobではPlanningAuthorizationの発行・永続化と、Taskless PLANNERのRoleExecution / Provider Start intentの記録まで利用できます。Start intentの記録はProvider実行やplanning完了の証拠ではありません。ローカル実行はTrusted JobのPlanner / Coder実行やJob完了を表しません。
 
