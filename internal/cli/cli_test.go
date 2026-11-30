@@ -1022,7 +1022,7 @@ func TestRunStopsBeforeProviderWhenJobIDCannotBeWritten(t *testing.T) {
 			os.Stdout, os.Stderr, VersionInfo{}))
 	}
 	if runtime.GOOS != "linux" {
-		t.Skip("taxion run currently supports Linux only")
+		t.Skip("fixture requires a POSIX shell and SIGPIPE behavior")
 	}
 	for _, brokenPipe := range []bool{false, true} {
 		t.Run(fmt.Sprintf("broken-pipe=%t", brokenPipe), func(t *testing.T) {
@@ -1077,7 +1077,7 @@ func TestRunStopsBeforeProviderWhenJobIDCannotBeWritten(t *testing.T) {
 
 func TestRunSetupFailureDoesNotClaimJob(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skip("taxion run currently supports Linux only")
+		t.Skip("fixture requires a POSIX shell and Unix TMPDIR failure injection")
 	}
 	helper := fakeCopilot(t)
 	marker := filepath.Join(t.TempDir(), "provider-started")
@@ -1998,7 +1998,7 @@ func TestDevProviderReviewReceivesWorkspaceChanges(t *testing.T) {
 
 func TestDevProviderReviewKeepsCoderAndEvidenceInSameWorkspace(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skip("workspace snapshots require Linux")
+		t.Skip("fixture replaces a held root via Linux descriptor cwd; Windows root replacement is refused and tested separately")
 	}
 	helper := fakeOpenCode(t)
 	work := testGitWorkspace(t)
@@ -2063,7 +2063,7 @@ func TestLocalReviewSourcesRequireExplicitTrackedLocalPaths(t *testing.T) {
 		}
 	}
 	work := testGitWorkspace(t)
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" || runtime.GOOS == "windows" {
 		if err := validateLocalReviewSources(context.Background(), work, []string{"tracked.txt"}); err != nil {
 			t.Fatalf("tracked source rejected: %v", err)
 		}
@@ -2180,8 +2180,8 @@ func TestReviewSourceIgnoresUnrelatedIndexConflict(t *testing.T) {
 }
 
 func TestDevProviderReviewRejectsInvalidSourcesBeforeProviderStarts(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("review source capture requires Linux")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("review source capture requires Linux or Windows")
 	}
 	for _, test := range []struct {
 		name  string
@@ -2200,7 +2200,7 @@ func TestDevProviderReviewRejectsInvalidSourcesBeforeProviderStarts(t *testing.T
 				t.Fatal(err)
 			}
 			if err := os.Symlink("tracked.txt", path); err != nil {
-				t.Fatal(err)
+				t.Skipf("symlinks unavailable: %v", err)
 			}
 		}},
 		{name: "binary", want: "not bounded text", setup: func(t *testing.T, path string) {
@@ -2218,10 +2218,8 @@ func TestDevProviderReviewRejectsInvalidSourcesBeforeProviderStarts(t *testing.T
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			work := testGitWorkspace(t)
-			helper := filepath.Join(t.TempDir(), "opencode")
-			if err := os.WriteFile(helper, []byte("#!/bin/sh\n: > provider-started\nexit 1\n"), 0700); err != nil {
-				t.Fatal(err)
-			}
+			helper := fakeOpenCode(t)
+			t.Setenv("TAXION_TEST_PROVIDER_START_MARKER", filepath.Join(work, "provider-started"))
 			const sourcePath = "docs/review-contract.txt"
 			installReviewSource(t, work, sourcePath, "review context\n")
 			test.setup(t, filepath.Join(work, filepath.FromSlash(sourcePath)))
@@ -2258,8 +2256,8 @@ func TestDevProviderReviewRejectsInvalidSourcesBeforeProviderStarts(t *testing.T
 }
 
 func TestDevProviderReviewUsesExplicitCurrentSourcesInAnotherRepository(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("review source capture requires Linux workspace snapshots")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("review source capture requires Linux or Windows workspace snapshots")
 	}
 	helper := fakeOpenCode(t)
 	work := testGitWorkspace(t)
@@ -2560,6 +2558,12 @@ func TestReportLocalErrorsPreservesCloseDiagnostic(t *testing.T) {
 func TestDevProviderACPHelper(t *testing.T) {
 	if os.Getenv("TAXION_TEST_CLI_HELPER") != "1" {
 		return
+	}
+	if marker := os.Getenv("TAXION_TEST_PROVIDER_START_MARKER"); marker != "" {
+		if err := os.WriteFile(marker, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(1)
 	}
 	if expected := os.Getenv("TAXION_TEST_EXPECT_HOME"); expected != "" {
 		config, err := os.ReadFile(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "existing-config"))
