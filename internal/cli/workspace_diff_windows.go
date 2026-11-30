@@ -155,7 +155,7 @@ func diffWorkspaceBytes(ctx context.Context, old, now []byte, _, _ bool) (result
 		return "", err
 	}
 	command := exec.CommandContext(ctx, "git", "-c", "core.attributesFile="+os.DevNull, "-c", "core.autocrlf=false",
-		"diff", "--no-index", "--no-ext-diff", "--no-textconv", "--unified=0", "--", a, b)
+		"diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0", "--inter-hunk-context=0", "--", a, b)
 	command.Dir = directory
 	command.Env = workspaceGitEnvironment()
 	var output, stderr limitedGitOutput

@@ -22,6 +22,27 @@ func windowsTestACL(t *testing.T, path string) string {
 	return sd.String()
 }
 
+func TestWindowsWorkspaceDiffIgnoresUserPatchFormatting(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(config, []byte("[color]\n\tui = always\n[diff]\n\tinterHunkContext = 10\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", config)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	diff, err := workspaceFileDiff(context.Background(), "source.txt",
+		workspaceFile{data: []byte("old first\npre-run private line\nold last\n"), mode: "100644"},
+		workspaceFile{data: []byte("new first\npre-run private line\nnew last\n"), mode: "100644"}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(diff, "\x1b") || strings.Contains(diff, "pre-run private line") {
+		t.Fatalf("user formatting leaked color or unchanged context: %q", diff)
+	}
+	if !strings.Contains(diff, "+new first") || !strings.Contains(diff, "+new last") {
+		t.Fatalf("changed lines were omitted: %q", diff)
+	}
+}
+
 func TestWindowsWorkspaceSnapshotsPreserveInheritedACL(t *testing.T) {
 	dir := testGitWorkspace(t)
 	before := windowsTestACL(t, dir)
