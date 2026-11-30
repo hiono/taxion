@@ -1524,6 +1524,62 @@ func TestACPAdapterInvalidatesSessionAfterCancelledPrompt(t *testing.T) {
 	}
 }
 
+func TestACPAdapterCancelsWithBlockedTextHandler(t *testing.T) {
+	t.Setenv("TAXION_ACP_HELPER", "1;block=block")
+	adapter := newACPTestAdapter(t)
+	defer adapter.Close()
+	start, err := adapter.Start(context.Background(), newACPTestStartRequest("start", "role_execution_1"), nil)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	adapter.mu.Lock()
+	session := adapter.byID[start.SessionID]
+	adapter.mu.Unlock()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	adapter.config.TextHandler = func(string) {
+		close(entered)
+		<-release
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := adapter.Send(ctx, TurnRequest{
+			OperationID: "operation_blocked_text", TurnID: "turn_blocked_text", SessionID: start.SessionID,
+			PromptSHA256: sha256Hex("block"), Prompt: "block", Deadline: time.Now().Add(5 * time.Second),
+		}, nil)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("text handler did not receive the partial output")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		var operationErr *OperationError
+		if !errors.As(err, &operationErr) || operationErr.Class != FailureAmbiguous {
+			t.Fatalf("cancelled Send error = %v, want ambiguous outcome", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked text handler prevented cancellation")
+	}
+	select {
+	case <-session.turnGate:
+		session.turnGate <- struct{}{}
+	default:
+		t.Fatal("blocked text handler retained the turn gate")
+	}
+	select {
+	case <-session.process.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked text handler prevented provider termination")
+	}
+}
+
 func TestACPAdapterKeepsRoleReservedUntilProcessExit(t *testing.T) {
 	t.Setenv("TAXION_ACP_HELPER", "1")
 	adapter := newACPTestAdapter(t)

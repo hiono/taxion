@@ -53,7 +53,7 @@ type ACPConfig struct {
 	AllowToolRequests   bool
 	FormRoleExecutionID string
 	FormHandler         func(context.Context, FormRequest) (FormResponse, error)
-	// TextHandler observes assistant text during a Turn, not evidence of completion.
+	// TextHandler observes assistant text, not completion, and may finish after a cancelled Turn.
 	TextHandler func(string)
 	// Environment lists additional non-secret host variables passed with an explicit alternate home.
 	// The default profile inherits the normal host environment.
@@ -782,7 +782,20 @@ func (a *ACPAdapter) send(ctx context.Context, session *acpSession, request Turn
 		}
 		output.WriteString(chunk)
 		if a.config.TextHandler != nil && !childSession {
-			a.config.TextHandler(chunk)
+			handler := a.config.TextHandler
+			written := make(chan struct{})
+			// One write is in flight; a stalled sink must not retain the provider turn.
+			go func() {
+				handler(chunk)
+				close(written)
+			}()
+			select {
+			case <-written:
+			case <-operationCtx.Done():
+				return operationCtx.Err()
+			case <-session.process.stop:
+				return errors.New("ACP transport closed")
+			}
 		}
 		return nil
 	}
